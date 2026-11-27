@@ -77,14 +77,17 @@ function cellStyle(fg: string, bg: string): string {
  * Render a TeletextPage as an HTML fragment.
  *
  * Layout strategy (compact, for <2 KB gzip on the /api endpoint):
- *   - Row 0 (header): 40 individual spans; cells 32–39 carry data-clock.
- *   - Rows 1–2 (double-height title): individual spans with tt-dh class.
- *   - Rows 3–22 (body) and row 23 (footer): rendered as a <div class="tt-row">
- *     containing a pre-escaped string, with coloured segments wrapped in
- *     <span style="…"> only where the colour differs from the row default.
- *     This avoids one span-per-cell for plain body rows.
+ *   - Every row is a <div class="tt-row"> block so rows stack vertically and
+ *     stay inside the 40-column frame with no overflow.
+ *   - Row 0 (header): one span per cell inside a tt-row; cells 32–39 carry
+ *     data-clock.
+ *   - Row 1 (double-height title): tt-row tt-dh-row containing one span per
+ *     cell; CSS doubles the row height with line-height.
+ *   - Row 2 (double-height shadow): tt-row tt-dh-shadow, hidden visually
+ *     (height:0, overflow:hidden) — real teletext lower-half shadow.
+ *   - Rows 3–23 (body / footer): compact run-length coloured spans.
  *
- * Row 0 always carries the full plain-text as aria-label for screen readers.
+ * The .tt-frame carries the full plain-text as aria-label for screen readers.
  */
 export function toHTML(page: TeletextPage): string {
   const plainAlt = toPlain(page)
@@ -93,39 +96,48 @@ export function toHTML(page: TeletextPage): string {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
 
-  let cells = "";
+  let rows = "";
 
   for (let r = 0; r < page.rows.length; r++) {
     const row = page.rows[r];
     if (!row) continue;
 
     if (r === 0) {
-      // Header: one span per cell; cells 32–39 get data-clock.
+      // Header row: one span per cell; cells 32–39 get data-clock.
+      let inner = "";
       for (let c = 0; c < row.length; c++) {
         const cell: Cell = row[c] ?? { char: " ", attr: { fg: "white", bg: "blue", doubleHeight: false, flash: false, mosaic: false } };
         const style = cellStyle(cell.attr.fg, cell.attr.bg);
         const ch = cell.char === "" ? " " : cell.char;
         const clockAttr = c >= 32 ? ` data-clock` : "";
         const styleAttr = style ? ` style="${style}"` : "";
-        cells += `<span class="tt-cell${clockAttr}"${styleAttr}>${escapeHtml(ch)}</span>`;
+        inner += `<span${clockAttr}${styleAttr}>${escapeHtml(ch)}</span>`;
       }
+      rows += `<div class="tt-row tt-hdr">${inner}</div>`;
       continue;
     }
 
-    if (r === 1 || r === 2) {
-      // Double-height title rows: one span per cell with tt-dh class.
+    if (r === 1) {
+      // Double-height title row: each cell is a span; row is visually 2× tall.
+      let inner = "";
       for (let c = 0; c < row.length; c++) {
         const cell: Cell = row[c] ?? { char: " ", attr: { fg: "cyan", bg: "black", doubleHeight: true, flash: false, mosaic: false } };
         const style = cellStyle(cell.attr.fg, cell.attr.bg);
         const ch = cell.char === "" ? " " : cell.char;
         const styleAttr = style ? ` style="${style}"` : "";
-        cells += `<span class="tt-cell tt-dh"${styleAttr}>${escapeHtml(ch)}</span>`;
+        inner += `<span${styleAttr}>${escapeHtml(ch)}</span>`;
       }
+      rows += `<div class="tt-row tt-dh-row">${inner}</div>`;
       continue;
     }
 
-    // Rows 3–23: compact row-level rendering.
-    // Walk the row and group consecutive cells that share the same colour.
+    if (r === 2) {
+      // Shadow row for double-height lower half — zero-height, hidden.
+      rows += `<div class="tt-row tt-dh-shadow" aria-hidden="true"></div>`;
+      continue;
+    }
+
+    // Rows 3–23: compact run-length coloured spans inside a tt-row div.
     let rowHtml = "";
     let spanOpen = false;
     let currentStyle = "";
@@ -141,7 +153,7 @@ export function toHTML(page: TeletextPage): string {
         if (st || fl) {
           const styleAttr = st ? ` style="${st}"` : "";
           const flashClass = fl ? " tt-flash" : "";
-          rowHtml += `<span class="tt-cell${flashClass}"${styleAttr}>`;
+          rowHtml += `<span class="${"tt-cell" + flashClass}"${styleAttr}>`;
           spanOpen = true;
           currentStyle = fl ? "__flash__" : st;
         } else {
@@ -152,10 +164,10 @@ export function toHTML(page: TeletextPage): string {
     }
     if (spanOpen) rowHtml += "</span>";
 
-    cells += `<div class="tt-row">${rowHtml}</div>`;
+    rows += `<div class="tt-row">${rowHtml}</div>`;
   }
 
-  return `<div class="tt-frame" role="img" aria-label="${plainAlt}" data-page="${page.number}" data-sub="${page.sub}" data-sub-total="${page.subTotal}">\n${cells}\n</div>`;
+  return `<div class="tt-frame" role="img" aria-label="${plainAlt}" data-page="${page.number}" data-sub="${page.sub}" data-sub-total="${page.subTotal}">\n${rows}\n</div>`;
 }
 
 // ---------------------------------------------------------------------------

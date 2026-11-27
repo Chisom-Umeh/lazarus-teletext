@@ -60,16 +60,20 @@ describe("toHTML", () => {
     expect(toHTML(makePage("x", 301))).toContain('data-page="301"');
   });
 
-  it("produces valid structure: 40 tt-cell spans in header, 22 tt-row divs in body", () => {
+  it("produces valid structure: all 24 rows are tt-row divs, header/dh rows have class markers", () => {
     const html = toHTML(makePage());
-    // Header row (0): 40 individual tt-cell spans
-    const headerCells = (html.match(/data-clock|<span class="tt-cell[^"]*"/g) ?? []).length;
-    // Rows 0–2 have 40 cells each = 120 tt-cell spans total
-    const totalCells = (html.match(/tt-cell/g) ?? []).length;
-    expect(totalCells).toBeGreaterThanOrEqual(40); // at least row 0
-    // Rows 3–23: 21 tt-row divs (3 to 22 body + row 23 footer)
+    // All 24 rows are <div class="tt-row ..."> blocks (header, dh-row, dh-shadow, body/footer)
     const rows = (html.match(/tt-row/g) ?? []).length;
-    expect(rows).toBe(21);
+    expect(rows).toBe(24);
+    // Header row carries tt-hdr class
+    expect(html).toContain("tt-hdr");
+    // Double-height title row carries tt-dh-row class
+    expect(html).toContain("tt-dh-row");
+    // Shadow row carries tt-dh-shadow
+    expect(html).toContain("tt-dh-shadow");
+    // Header row (row 0) has 8 data-clock cells (cols 32–39)
+    const clockCells = (html.match(/data-clock/g) ?? []).length;
+    expect(clockCells).toBe(8);
   });
 
   it("escapes HTML entities in cell characters", () => {
