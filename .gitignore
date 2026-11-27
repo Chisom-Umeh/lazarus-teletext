@@ -3,3 +3,5 @@ dist/
 .wrangler/
 .dev.vars
 *.log
+devpost-submission.md
+video-script.md
