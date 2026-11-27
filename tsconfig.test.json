@@ -4,7 +4,8 @@
     "types": [],
     "lib": ["ES2022"],
     "module": "ESNext",
-    "moduleResolution": "bundler"
+    "moduleResolution": "bundler",
+    "resolveJsonModule": true
   },
-  "include": ["src/**/*", "test/**/*"]
+  "include": ["src/**/*", "test/**/*", "content/**/*"]
 }

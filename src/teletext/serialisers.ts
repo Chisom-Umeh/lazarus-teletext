@@ -54,18 +54,37 @@ function colourVar(c: string): string {
 }
 
 function escapeHtml(s: string): string {
+  // Space is left as a literal space: .tt-cell uses white-space:pre so it
+  // renders correctly without &nbsp;, saving ~5 bytes per space cell.
   return s
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/ /g, "&nbsp;");
+    .replace(/"/g, "&quot;");
+}
+
+/** Default cell: white on black, normal. Skip inline style for these. */
+const DEFAULT_CELL_STYLE = `color:#ffffff;background:#000000`;
+
+function cellStyle(fg: string, bg: string): string {
+  const f = colourVar(fg);
+  const b = colourVar(bg);
+  if (f === "#ffffff" && b === "#000000") return "";
+  return `color:${f};background:${b}`;
 }
 
 /**
- * Render a TeletextPage as an HTML fragment containing a CSS-grid div.
- * Each cell becomes a <span> with inline style (colour, bg, double-height).
- * A hidden <div aria-label> carries the plain-text alternative (R6).
+ * Render a TeletextPage as an HTML fragment.
+ *
+ * Layout strategy (compact, for <2 KB gzip on the /api endpoint):
+ *   - Row 0 (header): 40 individual spans; cells 32–39 carry data-clock.
+ *   - Rows 1–2 (double-height title): individual spans with tt-dh class.
+ *   - Rows 3–22 (body) and row 23 (footer): rendered as a <div class="tt-row">
+ *     containing a pre-escaped string, with coloured segments wrapped in
+ *     <span style="…"> only where the colour differs from the row default.
+ *     This avoids one span-per-cell for plain body rows.
+ *
+ * Row 0 always carries the full plain-text as aria-label for screen readers.
  */
 export function toHTML(page: TeletextPage): string {
   const plainAlt = toPlain(page)
@@ -75,22 +94,68 @@ export function toHTML(page: TeletextPage): string {
     .replace(/"/g, "&quot;");
 
   let cells = "";
+
   for (let r = 0; r < page.rows.length; r++) {
     const row = page.rows[r];
     if (!row) continue;
+
+    if (r === 0) {
+      // Header: one span per cell; cells 32–39 get data-clock.
+      for (let c = 0; c < row.length; c++) {
+        const cell: Cell = row[c] ?? { char: " ", attr: { fg: "white", bg: "blue", doubleHeight: false, flash: false, mosaic: false } };
+        const style = cellStyle(cell.attr.fg, cell.attr.bg);
+        const ch = cell.char === "" ? " " : cell.char;
+        const clockAttr = c >= 32 ? ` data-clock` : "";
+        const styleAttr = style ? ` style="${style}"` : "";
+        cells += `<span class="tt-cell${clockAttr}"${styleAttr}>${escapeHtml(ch)}</span>`;
+      }
+      continue;
+    }
+
+    if (r === 1 || r === 2) {
+      // Double-height title rows: one span per cell with tt-dh class.
+      for (let c = 0; c < row.length; c++) {
+        const cell: Cell = row[c] ?? { char: " ", attr: { fg: "cyan", bg: "black", doubleHeight: true, flash: false, mosaic: false } };
+        const style = cellStyle(cell.attr.fg, cell.attr.bg);
+        const ch = cell.char === "" ? " " : cell.char;
+        const styleAttr = style ? ` style="${style}"` : "";
+        cells += `<span class="tt-cell tt-dh"${styleAttr}>${escapeHtml(ch)}</span>`;
+      }
+      continue;
+    }
+
+    // Rows 3–23: compact row-level rendering.
+    // Walk the row and group consecutive cells that share the same colour.
+    let rowHtml = "";
+    let spanOpen = false;
+    let currentStyle = "";
+
     for (let c = 0; c < row.length; c++) {
       const cell: Cell = row[c] ?? { char: " ", attr: { fg: "white", bg: "black", doubleHeight: false, flash: false, mosaic: false } };
-      const fg = colourVar(cell.attr.fg);
-      const bg = colourVar(cell.attr.bg);
-      const dh = cell.attr.doubleHeight ? " tt-dh" : "";
-      const fl = cell.attr.flash ? " tt-flash" : "";
+      const st = cellStyle(cell.attr.fg, cell.attr.bg);
+      const fl = cell.attr.flash;
       const ch = cell.char === "" ? " " : cell.char;
-      const escaped = escapeHtml(ch);
-      cells += `<span class="tt-cell${dh}${fl}" style="color:${fg};background:${bg}">${escaped}</span>`;
+
+      if (st !== currentStyle || fl) {
+        if (spanOpen) { rowHtml += "</span>"; spanOpen = false; }
+        if (st || fl) {
+          const styleAttr = st ? ` style="${st}"` : "";
+          const flashClass = fl ? " tt-flash" : "";
+          rowHtml += `<span class="tt-cell${flashClass}"${styleAttr}>`;
+          spanOpen = true;
+          currentStyle = fl ? "__flash__" : st;
+        } else {
+          currentStyle = "";
+        }
+      }
+      rowHtml += escapeHtml(ch);
     }
+    if (spanOpen) rowHtml += "</span>";
+
+    cells += `<div class="tt-row">${rowHtml}</div>`;
   }
 
-  return `<div class="tt-frame" role="img" aria-label="${plainAlt}" data-page="${page.number}" data-sub="${page.sub}">\n${cells}\n</div>`;
+  return `<div class="tt-frame" role="img" aria-label="${plainAlt}" data-page="${page.number}" data-sub="${page.sub}" data-sub-total="${page.subTotal}">\n${cells}\n</div>`;
 }
 
 // ---------------------------------------------------------------------------
@@ -102,27 +167,34 @@ const SMS_MAX_SEGMENTS = 3;
 
 /**
  * Produce up to 3 × 160-char segments from the plain text of a page.
+ *
+ * Header (row 0) and fastext footer (row 23) are omitted — they are not
+ * meaningful over SMS.  The output is: title (row 1 body, uppercased) +
+ * blank line + body rows 3–22.
+ *
  * When the text is cut, appends "…more: PAGE {number} {sub+1}" on the last
  * segment so the user knows to request the next subpage.
  */
 export function toSMS(page: TeletextPage): string[] {
-  const plain = toPlain(page);
-  // Collapse whitespace: join lines with single space
-  const collapsed = plain
-    .split("\n")
+  // Rows 1–22 only (skip row 0 header and row 23 footer).
+  const lines: string[] = [];
+  for (let r = 1; r <= 22; r++) {
+    const row = page.rows[r];
+    if (row) lines.push(rowText(row).trimEnd());
+  }
+  // Collapse: join non-empty lines with a single space
+  const collapsed = lines
     .map((l) => l.trim())
     .filter((l) => l.length > 0)
     .join(" ");
 
   const maxChars = SMS_SEGMENT * SMS_MAX_SEGMENTS;
   let text = collapsed;
-  let truncated = false;
 
   if (text.length > maxChars) {
     const hasMore = page.sub < page.subTotal;
     const suffix = hasMore ? ` ...more: PAGE ${page.number} ${page.sub + 1}` : "";
     text = text.slice(0, maxChars - suffix.length) + suffix;
-    truncated = true;
   }
 
   // Split into 160-char segments

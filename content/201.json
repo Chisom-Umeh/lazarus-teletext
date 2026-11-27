@@ -1,0 +1,8 @@
+{
+  "pageNumber": 201,
+  "title": "LASSA FEVER SAMPLE",
+  "body": "SAMPLE -- NOT REAL DATA\nSource: none (demo)\n\nSTATE       SUSPECTED  CONFIRMED\nEdo         XX         XX\nOndo        XX         XX\nBauchi      XX         XX\n\nXX = figure withheld in demo.\nReal data: cite NCDC situation\nreport with date.\n\nP200 for all outbreak alerts.",
+  "source": "none (demo)",
+  "fastext": { "red": 100, "green": 200, "yellow": 202, "cyan": 203 },
+  "updatedAt": "2024-01-01T00:00:00Z"
+}

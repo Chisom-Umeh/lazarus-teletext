@@ -7,6 +7,7 @@
  *   R1.3  Row 0 is always the header
  *   R1.4  Every serialised page is under 1024 bytes as plain text
  *   R1.5  Concatenating subpage plain texts (whitespace-normalised) = input
+ *         (also holds when input contains explicit newlines)
  */
 
 import { describe, it, expect } from "vitest";
@@ -28,22 +29,16 @@ describe("wrapText", () => {
   });
 
   it("wraps a simple sentence", () => {
-    const lines = wrapText("hello world", 7);
-    expect(lines).toEqual(["hello", "world"]);
+    expect(wrapText("hello world", 7)).toEqual(["hello", "world"]);
   });
 
   it("keeps words that fit on one line together", () => {
-    const lines = wrapText("hello world", 11);
-    expect(lines).toEqual(["hello world"]);
+    expect(wrapText("hello world", 11)).toEqual(["hello world"]);
   });
 
   it("hyphenates a word longer than maxWidth", () => {
-    // maxWidth=5: word "abcdefghij" → "abcd-" "efgh-" "ij"
     const lines = wrapText("abcdefghij", 5);
-    for (const l of lines) {
-      expect(l.length).toBeLessThanOrEqual(5);
-    }
-    // Reconstruct: strip hyphens at end of lines (except last), join
+    for (const l of lines) expect(l.length).toBeLessThanOrEqual(5);
     const reconstructed = lines
       .map((l, i) => (i < lines.length - 1 && l.endsWith("-") ? l.slice(0, -1) : l))
       .join("");
@@ -52,9 +47,40 @@ describe("wrapText", () => {
 
   it("never produces a line longer than maxWidth", () => {
     const lines = wrapText("the quick brown fox jumps over the lazy dog", 15);
-    for (const l of lines) {
-      expect(l.length).toBeLessThanOrEqual(15);
-    }
+    for (const l of lines) expect(l.length).toBeLessThanOrEqual(15);
+  });
+
+  // ── Newline-awareness (item 1) ───────────────────────────────────────
+
+  it("honours explicit newlines: each \\n starts a new row", () => {
+    expect(wrapText("Line one\nLine two\nLine three", 40))
+      .toEqual(["Line one", "Line two", "Line three"]);
+  });
+
+  it("preserves interior blank lines", () => {
+    expect(wrapText("A\n\nB", 40)).toEqual(["A", "", "B"]);
+  });
+
+  it("strips a single trailing blank row produced by a trailing \\n", () => {
+    expect(wrapText(["A", "B", ""].join("\n"), 40)).toEqual(["A", "B"]);
+  });
+
+  it("wraps a long segment within an explicit-newline section", () => {
+    const lines = wrapText("AAAA BBBB CCCC DDDD\nEEEE", 10);
+    for (const l of lines) expect(l.length).toBeLessThanOrEqual(10);
+    expect(lines).toContain("EEEE");
+  });
+
+  it("bullet-list body produces one row per bullet (not one paragraph)", () => {
+    const body = [
+      "- First bullet",
+      "- Second bullet",
+      "- Third bullet",
+    ].join("\n");
+    const lines = wrapText(body, 40);
+    expect(lines[0]).toBe("- First bullet");
+    expect(lines[1]).toBe("- Second bullet");
+    expect(lines[2]).toBe("- Third bullet");
   });
 });
 
@@ -71,31 +97,28 @@ describe("layout", () => {
   };
 
   it("produces at least one page", () => {
-    const pages = layout(simpleBulletin);
-    expect(pages.length).toBeGreaterThanOrEqual(1);
+    expect(layout(simpleBulletin).length).toBeGreaterThanOrEqual(1);
   });
 
   it("every frame is exactly 24 rows × 40 cells", () => {
-    const pages = layout(simpleBulletin);
-    for (const page of pages) {
+    for (const page of layout(simpleBulletin)) {
       expect(page.rows.length).toBe(24);
-      for (const row of page.rows) {
-        expect(row.length).toBe(40);
-      }
+      for (const row of page.rows) expect(row.length).toBe(40);
     }
   });
 
   it("row 0 is always the header (contains page number)", () => {
-    const pages = layout(simpleBulletin);
-    for (const page of pages) {
+    for (const page of layout(simpleBulletin)) {
       const header = page.rows[0]!.map((c) => c.char).join("");
       expect(header).toContain("300");
     }
   });
 
   it("subpage numbering is 1-based and consistent", () => {
-    // 21 distinct lines of ~35 chars each forces at least 2 subpages (20 body rows max each)
-    const longBody = Array.from({ length: 21 }, (_, i) => `Body line number ${i + 1} with extra text`).join("\n");
+    // 21 distinct lines of ~35 chars each forces at least 2 subpages
+    const longBody = Array.from({ length: 21 }, (_, i) =>
+      `Body line number ${i + 1} with extra text`,
+    ).join("\n");
     const pages = layout({ ...simpleBulletin, body: longBody });
     expect(pages.length).toBeGreaterThanOrEqual(2);
     for (let i = 0; i < pages.length; i++) {
@@ -105,10 +128,21 @@ describe("layout", () => {
   });
 
   it("sets page number correctly", () => {
-    const pages = layout(simpleBulletin);
-    for (const page of pages) {
+    for (const page of layout(simpleBulletin)) {
       expect(page.number).toBe(300);
     }
+  });
+
+  it("body rows with explicit newlines stay on separate rows in the grid", () => {
+    // Each bullet must appear on its own grid row (rows 3–22).
+    const body = "- Bullet one\n- Bullet two\n- Bullet three";
+    const page = layout({ pageNumber: 301, title: "T", body, updatedAt: "2024-01-01T00:00:00Z" })[0]!;
+    const row3 = page.rows[3]!.map((c) => c.char).join("").trimEnd();
+    const row4 = page.rows[4]!.map((c) => c.char).join("").trimEnd();
+    const row5 = page.rows[5]!.map((c) => c.char).join("").trimEnd();
+    expect(row3).toBe("- Bullet one");
+    expect(row4).toContain("Bullet two");
+    expect(row5).toContain("Bullet three");
   });
 });
 
@@ -140,22 +174,38 @@ const printableAscii = fc.string({
 });
 
 describe("R1.1 — no row exceeds 40 visible characters", () => {
-  it("holds for arbitrary body text", () => {
+  it("holds for arbitrary body text (no newlines)", () => {
     fc.assert(
       fc.property(
         printableAscii,
         fc.string({ minLength: 1, maxLength: 40 }),
         (body, title) => {
-          const pages = layout({
-            pageNumber: 100,
-            title,
-            body,
-            updatedAt: "2024-01-01T00:00:00Z",
-          });
+          const pages = layout({ pageNumber: 100, title, body, updatedAt: "2024-01-01T00:00:00Z" });
           for (const page of pages) {
             for (const row of page.rows) {
-              const visible = row.filter((c) => c.char !== "").length;
-              expect(visible).toBeLessThanOrEqual(40);
+              expect(row.filter((c) => c.char !== "").length).toBeLessThanOrEqual(40);
+              expect(row.length).toBe(40);
+            }
+          }
+        },
+      ),
+      { numRuns: 200 },
+    );
+  });
+
+  it("holds when input contains explicit newlines", () => {
+    fc.assert(
+      fc.property(
+        // words separated by spaces or newlines
+        fc.array(
+          fc.string({ minLength: 0, maxLength: 20, unit: fc.mapToConstant({ num: 26, build: (n) => String.fromCharCode(n + 65) }) }),
+          { minLength: 0, maxLength: 50 },
+        ).map((words) => words.join(Math.random() > 0.5 ? "\n" : " ")),
+        fc.string({ minLength: 1, maxLength: 40 }),
+        (body, title) => {
+          const pages = layout({ pageNumber: 100, title, body, updatedAt: "2024-01-01T00:00:00Z" });
+          for (const page of pages) {
+            for (const row of page.rows) {
               expect(row.length).toBe(40);
             }
           }
@@ -172,26 +222,13 @@ describe("R1.2 — text is never dropped across subpages", () => {
       fc.property(
         printableAscii,
         (body) => {
-          const pages = layout({
-            pageNumber: 101,
-            title: "TITLE",
-            body,
-            updatedAt: "2024-01-01T00:00:00Z",
-          });
-          // Words in the input
+          const pages = layout({ pageNumber: 101, title: "TITLE", body, updatedAt: "2024-01-01T00:00:00Z" });
           const inputWords = body.split(/\s+/).filter((w) => w.length > 0);
-          if (inputWords.length === 0) return; // empty input is fine
-
-          // Collect all body text from all subpages
+          if (inputWords.length === 0) return;
           const allText = pages.map(extractBodyText).join(" ");
           const outputWords = allText.split(/\s+/).filter((w) => w.length > 0);
-
-          // Reconstruct hyphenated words: join fragments split by "-\n"
-          // For the property test we just check that every input word appears
-          // as a substring of the concatenated output (allowing hyphenation).
-          const outputConcat = outputWords.join("");
+          const outputStripped = outputWords.join("").replace(/-/g, "");
           const inputStripped = inputWords.join("").replace(/-/g, "");
-          const outputStripped = outputConcat.replace(/-/g, "");
           expect(outputStripped).toBe(inputStripped);
         },
       ),
@@ -207,15 +244,9 @@ describe("R1.4 — plain text ≤ 1024 bytes", () => {
         printableAscii,
         fc.string({ minLength: 1, maxLength: 40 }),
         (body, title) => {
-          const pages = layout({
-            pageNumber: 102,
-            title,
-            body,
-            updatedAt: "2024-01-01T00:00:00Z",
-          });
+          const pages = layout({ pageNumber: 102, title, body, updatedAt: "2024-01-01T00:00:00Z" });
           for (const page of pages) {
-            const plain = toPlain(page);
-            const bytes = new TextEncoder().encode(plain).length;
+            const bytes = new TextEncoder().encode(toPlain(page)).length;
             expect(bytes).toBeLessThanOrEqual(1024);
           }
         },
@@ -226,10 +257,9 @@ describe("R1.4 — plain text ≤ 1024 bytes", () => {
 });
 
 describe("R1.5 — subpage concatenation equals input (whitespace-normalised)", () => {
-  it("holds for arbitrary inputs", () => {
+  it("holds for inputs without newlines", () => {
     fc.assert(
       fc.property(
-        // Use only word characters + spaces so hyphenation is rare and predictable
         fc.string({
           minLength: 0,
           maxLength: 1000,
@@ -242,24 +272,39 @@ describe("R1.5 — subpage concatenation equals input (whitespace-normalised)", 
         (body) => {
           const inputNorm = normaliseWS(body);
           if (inputNorm.length === 0) return;
-
-          const pages = layout({
-            pageNumber: 103,
-            title: "T",
-            body,
-            updatedAt: "2024-01-01T00:00:00Z",
-          });
-
-          // Collect body text from all pages (rows 3-22, excluding header/title/footer)
-          const allBodyText = pages
-            .map(extractBodyText)
-            .join(" ");
-          const outputNorm = normaliseWS(allBodyText);
-
+          const pages = layout({ pageNumber: 103, title: "T", body, updatedAt: "2024-01-01T00:00:00Z" });
+          const outputNorm = normaliseWS(pages.map(extractBodyText).join(" "));
           expect(outputNorm).toBe(inputNorm);
         },
       ),
       { numRuns: 300 },
+    );
+  });
+
+  it("holds when input contains explicit newlines (blank lines preserved as spaces)", () => {
+    fc.assert(
+      fc.property(
+        // words + newlines; no other whitespace
+        fc.array(
+          fc.string({
+            minLength: 0,
+            maxLength: 15,
+            unit: fc.mapToConstant(
+              { num: 26, build: (n) => String.fromCharCode(n + 65) },
+              { num: 10, build: (n) => String.fromCharCode(n + 48) },
+            ),
+          }),
+          { minLength: 1, maxLength: 40 },
+        ).map((words) => words.join("\n")),
+        (body) => {
+          const inputNorm = normaliseWS(body);
+          if (inputNorm.length === 0) return;
+          const pages = layout({ pageNumber: 104, title: "T", body, updatedAt: "2024-01-01T00:00:00Z" });
+          const outputNorm = normaliseWS(pages.map(extractBodyText).join(" "));
+          expect(outputNorm).toBe(inputNorm);
+        },
+      ),
+      { numRuns: 200 },
     );
   });
 });

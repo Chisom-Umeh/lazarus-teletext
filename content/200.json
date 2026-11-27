@@ -1,0 +1,8 @@
+{
+  "pageNumber": 200,
+  "title": "OUTBREAK ALERTS",
+  "body": "SAMPLE -- NOT REAL DATA\nSource: none (demo)\n\n201  LASSA FEVER -- SAMPLE\n202  MPOX -- SAMPLE\n203  CHOLERA -- SAMPLE\n\nReal figures must cite:\nNCDC situation report, <date>\n\nContact: ncdc.gov.ng",
+  "source": "none (demo)",
+  "fastext": { "red": 100, "green": 201, "yellow": 202, "cyan": 203 },
+  "updatedAt": "2024-01-01T00:00:00Z"
+}

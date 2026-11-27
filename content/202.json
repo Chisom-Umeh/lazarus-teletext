@@ -1,0 +1,8 @@
+{
+  "pageNumber": 202,
+  "title": "MPOX SAMPLE",
+  "body": "SAMPLE -- NOT REAL DATA\nSource: none (demo)\n\nSTATE       SUSPECTED  CONFIRMED\nLagos       XX         XX\nFCT         XX         XX\nRivers      XX         XX\n\nXX = figure withheld in demo.\nReal data: cite NCDC situation\nreport with date.\n\nP200 for all outbreak alerts.",
+  "source": "none (demo)",
+  "fastext": { "red": 100, "green": 200, "yellow": 201, "cyan": 203 },
+  "updatedAt": "2024-01-01T00:00:00Z"
+}

@@ -45,39 +45,66 @@ const BODY_ROWS = 20;
 const FRAME_ROWS = 24;
 
 /**
- * Wrap `text` to at most `maxWidth` visible characters per line, breaking on
- * spaces. Words longer than `maxWidth - 2` are hyphenated (a hyphen counts).
+ * Wrap `text` to at most `maxWidth` visible characters per line.
+ *
+ * Explicit newlines in the input are honoured:
+ *   - A "\n" ends the current line and starts a new row.
+ *   - A blank line (empty string between two "\n"s) produces an empty row.
+ *
+ * Within each logical line words are wrapped to `maxWidth`, breaking on
+ * spaces.  Words longer than `maxWidth - 2` are hyphenated (a hyphen counts
+ * toward the width).
+ *
  * Returns an array of lines with no trailing spaces.
  */
 export function wrapText(text: string, maxWidth: number): string[] {
   if (maxWidth < 1) return [];
-  const words = text.split(/\s+/).filter((w) => w.length > 0);
+
+  // Split on explicit newlines first; each segment is wrapped independently.
+  const segments = text.split("\n");
   const lines: string[] = [];
-  let current = "";
 
-  for (const word of words) {
-    // A word that is too long must be hyphenated
-    const chunks: string[] = [];
-    let remaining = word;
-    while (remaining.length > maxWidth) {
-      // Break at maxWidth-1, insert hyphen
-      chunks.push(remaining.slice(0, maxWidth - 1) + "-");
-      remaining = remaining.slice(maxWidth - 1);
+  for (const segment of segments) {
+    // Blank segment → preserve as an empty row.
+    const words = segment.split(/[ \t]+/).filter((w) => w.length > 0);
+    if (words.length === 0) {
+      lines.push("");
+      continue;
     }
-    chunks.push(remaining);
 
-    for (const chunk of chunks) {
-      if (current.length === 0) {
-        current = chunk;
-      } else if (current.length + 1 + chunk.length <= maxWidth) {
-        current += " " + chunk;
-      } else {
-        lines.push(current);
-        current = chunk;
+    // Word-wrap this segment.
+    let current = "";
+    for (const word of words) {
+      // A word that is too long must be hyphenated.
+      const chunks: string[] = [];
+      let remaining = word;
+      while (remaining.length > maxWidth) {
+        chunks.push(remaining.slice(0, maxWidth - 1) + "-");
+        remaining = remaining.slice(maxWidth - 1);
+      }
+      chunks.push(remaining);
+
+      for (const chunk of chunks) {
+        if (current.length === 0) {
+          current = chunk;
+        } else if (current.length + 1 + chunk.length <= maxWidth) {
+          current += " " + chunk;
+        } else {
+          lines.push(current);
+          current = chunk;
+        }
       }
     }
+    if (current.length > 0) lines.push(current);
   }
-  if (current.length > 0) lines.push(current);
+
+  // Strip trailing empty rows that come only from a trailing newline in the
+  // input (e.g. the final "\n" in a joined array).  Interior blank rows are
+  // preserved.
+  while (lines.length > 0 && lines[lines.length - 1] === "") {
+    lines.pop();
+  }
+
   return lines;
 }
 
@@ -87,15 +114,60 @@ function padTo(s: string, width: number, fill = " "): string {
   return s + fill.repeat(width - s.length);
 }
 
-/** Build the header row (row 0) for a given page/sub/total. */
-function buildHeader(grid: Cell[][], pageNumber: number, sub: number, total: number): void {
-  const SERVICE = "LAZARUS TELETEXT";
+/**
+ * Format a Date in Africa/Lagos time as "DDD DD MMM HH:MM:SS" (17 chars).
+ * Falls back to UTC if the runtime has no Intl.DateTimeFormat with timeZone.
+ */
+export function formatHeaderDateTime(now: Date): { date: string; time: string } {
+  try {
+    const fmt = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Africa/Lagos",
+      weekday: "short",
+      day: "2-digit",
+      month: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    });
+    const parts = fmt.formatToParts(now);
+    const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+    const weekday = get("weekday").toUpperCase().slice(0, 3);
+    const day = get("day");
+    const month = get("month").toUpperCase().slice(0, 3);
+    const hour = get("hour");
+    const minute = get("minute");
+    const second = get("second");
+    return {
+      date: `${weekday} ${day} ${month}`,         // e.g. "FRI 27 NOV"  — 10 chars
+      time: `${hour}:${minute}:${second}`,          // e.g. "17:05:12"   — 8 chars
+    };
+  } catch {
+    // Fallback: UTC
+    const p2 = (n: number) => String(n).padStart(2, "0");
+    const days = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+    const months = ["JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC"];
+    return {
+      date: `${days[now.getUTCDay()]} ${p2(now.getUTCDate())} ${months[now.getUTCMonth()]}`,
+      time: `${p2(now.getUTCHours())}:${p2(now.getUTCMinutes())}:${p2(now.getUTCSeconds())}`,
+    };
+  }
+}
+
+/** Build the header row (row 0) for a given page/sub/total and timestamp. */
+function buildHeader(grid: Cell[][], pageNumber: number, sub: number, total: number, now: Date): void {
+  const { date, time } = formatHeaderDateTime(now);
+  // e.g. "LAZARUS P301 FRI 27 NOV 17:05:12"
+  // Service prefix: "LAZARUS " (8) + "P" + page (up to 3) + sub suffix
   const pageStr = sub > 1 || total > 1 ? `P${pageNumber} ${sub}/${total}` : `P${pageNumber}`;
-  const clockPlaceholder = "00:00:00"; // replaced by client-side JS
-  // Layout: SERVICE (16) | spaces | pageStr centred | spaces | clock (8)
-  // Total = 40
-  const middle = padTo(pageStr, 40 - SERVICE.length - clockPlaceholder.length, " ");
-  const headerText = SERVICE + middle + clockPlaceholder;
+  // Left: "LAZARUS " (8) + pageStr
+  const left = "LAZARUS " + pageStr;
+  // Right: date (10) + " " (1) + time (8) = 19 chars; time cell gets data-clock
+  // Total target 40: left + spaces + date + " " + clock(8)
+  const clockLen = 8;
+  const dateStr = date; // 10 chars
+  const spacer = padTo("", 40 - left.length - dateStr.length - 1 - clockLen, " ");
+  const headerText = left + spacer + dateStr + " " + time;
   writeString(grid, 0, 0, headerText.slice(0, 40), { fg: "white", bg: "blue" });
 }
 
@@ -143,15 +215,17 @@ function buildFooter(grid: Cell[][], fastext: Fastext): void {
 export function layout(input: BulletinInput): TeletextPage[] {
   const fastext = input.fastext ?? DEFAULT_FASTEXT;
   const updatedAt = input.updatedAt ?? new Date().toISOString();
+  const now = new Date(updatedAt);
 
   // Wrap title for the double-height row (40 cols)
   const titleLines = wrapText(input.title, BODY_COLS);
   const titleDisplay = titleLines[0] ?? "";
 
-  // Wrap body text to 40 cols
+  // Wrap body text to 40 cols, honouring explicit newlines.
   const bodyLines = wrapText(input.body, BODY_COLS);
 
-  // Chunk body lines into subpages of BODY_ROWS each
+  // Chunk body lines into subpages of BODY_ROWS each.
+  // We must always produce at least one subpage (even for empty body).
   const chunks: string[][] = [];
   for (let i = 0; i < bodyLines.length || chunks.length === 0; i += BODY_ROWS) {
     chunks.push(bodyLines.slice(i, i + BODY_ROWS));
@@ -164,7 +238,7 @@ export function layout(input: BulletinInput): TeletextPage[] {
     const sub = si + 1;
     const grid = blankGrid();
 
-    buildHeader(grid, input.pageNumber, sub, total);
+    buildHeader(grid, input.pageNumber, sub, total, now);
     buildTitle(grid, titleDisplay);
 
     // Write body rows starting at row 3

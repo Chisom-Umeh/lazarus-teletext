@@ -2,16 +2,19 @@
  * Lazarus Teletext — Cloudflare Worker entry point.
  *
  * Routes:
- *   GET  /health          → 200 JSON  { ok: true, version }
- *   GET  /p/:page[/:sub]  → HTML teletext frame (full shell with renderer)
- *   GET  /txt/:page[/:sub]→ plain text ≤1 KB
- *   POST /sms             → Africa's Talking inbound webhook
- *   GET  /api/page/:page[/:sub] → JSON page data
- *   GET  /editor          → editor console (Bearer auth via EDITOR_SECRET)
- *   POST /editor/preview  → preview rendered HTML
- *   POST /editor/publish  → publish bulletin to D1
- *   GET  /p/888           → toggles large-print mode (redirect back)
- *   *                     → redirect to /p/100
+ *   GET  /health                → 200 JSON  { ok, version, storage }
+ *   GET  /p/:page[/:sub]        → HTML teletext frame (SPA shell)
+ *   GET  /txt/:page[/:sub]      → plain text ≤1 KB
+ *   POST /sms                   → Africa's Talking inbound webhook
+ *   GET  /api/page/:page[/:sub] → compact JSON for SPA navigation
+ *   GET  /editor                → editor console (no auth required for GET)
+ *   POST /editor/preview        → preview (requires Authorization: Bearer)
+ *   POST /editor/publish        → publish to D1 (requires Bearer + name + source for 300–499)
+ *   *                           → redirect to /p/100
+ *
+ * R2.3: unknown page → show page 100 with a PAGE NOT IN SERVICE banner (200 OK).
+ * R4.3: /api/page returns compact JSON (<2 KB gzip); client does history.pushState.
+ * R5.1–R5.3: editor GET is open; API calls need Bearer; publishing 300–499 requires source.
  */
 
 import { layout } from "../teletext/layout.ts";
@@ -25,7 +28,7 @@ export interface Env {
   EDITOR_SECRET?: string;
 }
 
-const VERSION = "0.2.0";
+const VERSION = "0.3.0";
 
 // ---------------------------------------------------------------------------
 // D1 helpers
@@ -87,19 +90,65 @@ async function getPage(
 }
 
 // ---------------------------------------------------------------------------
-// Inline client-side script (Tasks 5 & 6)
+// Compact JSON for /api/page — R4.3
 // ---------------------------------------------------------------------------
 
-/** Minimal client script: clock, CRT, large-print, keypad, fastext, 888 toggle. */
+/** Minimal serialisable representation sent to the SPA client. */
+interface PageApiResponse {
+  number: number;
+  sub: number;
+  subTotal: number;
+  html: string;
+  plain: string;
+  fastext: TeletextPage["fastext"];
+  source?: string;
+  updatedAt: string;
+}
+
+function toApiResponse(page: TeletextPage): PageApiResponse {
+  return {
+    number: page.number,
+    sub: page.sub,
+    subTotal: page.subTotal,
+    html: toHTML(page),
+    plain: toPlain(page),
+    fastext: page.fastext,
+    source: page.source,
+    updatedAt: page.updatedAt,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Inline client-side script
+// ---------------------------------------------------------------------------
+// Uses fetch + history.pushState for all page changes after first load (R4.3).
+// Falls back to window.location if the JSON API is unavailable.
+
 const CLIENT_SCRIPT = `
 (function(){
 "use strict";
 var LP_KEY="tt-lp",CRT_KEY="tt-crt";
 
 function padZ(n){return String(n).padStart(2,"0")}
-function clockStr(){var d=new Date();return padZ(d.getHours())+":"+padZ(d.getMinutes())+":"+padZ(d.getSeconds())}
+function lagosClockStr(){
+  try{
+    var d=new Date();
+    var fmt=new Intl.DateTimeFormat("en-GB",{timeZone:"Africa/Lagos",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false});
+    var parts=fmt.formatToParts(d);
+    var get=function(t){var p=parts.find(function(x){return x.type===t;});return p?p.value:"00";};
+    return get("hour")+":"+get("minute")+":"+get("second");
+  }catch(e){
+    var d2=new Date();
+    return padZ(d2.getHours())+":"+padZ(d2.getMinutes())+":"+padZ(d2.getSeconds());
+  }
+}
 function tickClock(){
-  document.querySelectorAll("[data-clock]").forEach(function(el){el.textContent=clockStr()});
+  var t=lagosClockStr();
+  var cells=document.querySelectorAll("[data-clock]");
+  // cells 32-39 each hold one char of "HH:MM:SS"
+  for(var i=0;i<cells.length&&i<t.length;i++){
+    cells[i].textContent=t[i];
+  }
 }
 
 function isLP(){return localStorage.getItem(LP_KEY)==="1"}
@@ -119,25 +168,91 @@ function applyCRT(on){
 }
 function toggleCRT(){var n=!isCRT();localStorage.setItem(CRT_KEY,n?"1":"0");applyCRT(n);}
 
-var digitBuf="",rollTimer=null;
+// ── SPA navigation (R4.3) ─────────────────────────────────────────────────
+function triggerReveal(){
+  var s=document.getElementById("tt-screen");
+  if(!s)return;s.classList.remove("tt-reveal");void s.offsetWidth;s.classList.add("tt-reveal");
+}
+
+function updateFastext(ft){
+  if(!ft)return;
+  var cols=["red","green","yellow","cyan"];
+  cols.forEach(function(col){
+    var btn=document.querySelector("[data-fastext=\\""+col+"\\"]");
+    if(!btn)return;
+    btn.setAttribute("data-href","/p/"+ft[col]);
+    btn.textContent="P"+ft[col];
+    btn.setAttribute("aria-label",col.toUpperCase()+" key — page "+ft[col]);
+  });
+}
+
+function updateSubNav(sub,subTotal){
+  var prev=document.getElementById("tt-prev-sub");
+  var next=document.getElementById("tt-next-sub");
+  var label=document.querySelector(".tt-subpages span");
+  if(label){label.textContent="Page "+(sub===1&&subTotal===1?"":""+sub+"/"+subTotal);}
+  if(prev){prev.disabled=sub<=1;prev.setAttribute("aria-disabled",String(sub<=1));}
+  if(next){next.disabled=sub>=subTotal;next.setAttribute("aria-disabled",String(sub>=subTotal));}
+}
+
+function spaLoad(page,sub,push){
+  var url="/api/page/"+page+(sub>1?"/"+sub:"");
+  fetch(url).then(function(r){
+    if(!r.ok)throw new Error("api "+r.status);
+    return r.json();
+  }).then(function(data){
+    var screen=document.getElementById("tt-screen");
+    if(!screen)return;
+    screen.innerHTML=data.html;
+    // Update title
+    document.title="Lazarus Teletext — Page "+data.number+(data.subTotal>1?" ("+data.sub+"/"+data.subTotal+")":"");
+    // Update sr-only pre
+    var srPre=document.querySelector("[role=region] pre");
+    if(srPre)srPre.textContent=data.plain;
+    // Update sr-only aria-label
+    var srDiv=document.querySelector("[role=region]");
+    if(srDiv)srDiv.setAttribute("aria-label","Page "+data.number+" plain text alternative");
+    // Update fastext
+    updateFastext(data.fastext);
+    updateSubNav(data.sub,data.subTotal);
+    if(push)history.pushState({page:data.number,sub:data.sub},document.title,"/p/"+data.number+(data.sub>1?"/"+data.sub:""));
+    triggerReveal();
+    tickClock();
+    // Handle page 888 toggle
+    if(data.number===888){
+      toggleLP();
+      var ref=document.referrer;
+      var back=(ref&&new URL(ref).pathname.startsWith("/p/"))?new URL(ref).pathname:"/p/100";
+      window.location.replace(back);
+    }
+  }).catch(function(){
+    // Fallback: full navigation
+    window.location.href="/p/"+page+(sub>1?"/"+sub:"");
+  });
+}
+
+var digitBuf="",rollTimer=null,rollDisplay=null;
 function updateDigits(d){
   var el=document.getElementById("tt-digit-display");
   if(el){el.textContent=d.padEnd(3,"-");el.setAttribute("aria-label","Entering page: "+d);}
 }
-function navTo(page,sub){window.location.href="/p/"+page+(sub>1?"/"+sub:"");}
 function handleDigit(d){
   digitBuf+=d;updateDigits(digitBuf);
   if(rollTimer)clearTimeout(rollTimer);
   if(digitBuf.length>=3){
     var t=parseInt(digitBuf,10);digitBuf="";updateDigits("---");
-    setTimeout(function(){navTo(t,1);},150);
+    setTimeout(function(){spaLoad(t,1,true);},150);
   } else {
     rollTimer=setTimeout(function(){digitBuf="";updateDigits("---");},2500);
   }
 }
 function fasTextKey(col){
   var btn=document.querySelector("[data-fastext=\\""+col+"\\"]");
-  if(btn){var h=btn.getAttribute("data-href");if(h)window.location.href=h;}
+  if(!btn)return;
+  var h=btn.getAttribute("data-href");
+  if(!h)return;
+  var m=h.match(/\\/p\\/(\\d+)(?:\\/(\\d+))?/);
+  if(m)spaLoad(parseInt(m[1],10),parseInt(m[2]||"1",10),true);
 }
 function subNav(delta){
   var f=document.querySelector(".tt-frame");
@@ -145,11 +260,8 @@ function subNav(delta){
   var pg=parseInt(f.dataset.page||"100",10);
   var sub=parseInt(f.dataset.sub||"1",10);
   var tot=parseInt(f.dataset.subTotal||"1",10);
-  var t=sub+delta;if(t<1||t>tot)return;navTo(pg,t);
-}
-function triggerReveal(){
-  var s=document.getElementById("tt-screen");
-  if(!s)return;s.classList.remove("tt-reveal");void s.offsetWidth;s.classList.add("tt-reveal");
+  var t=sub+delta;if(t<1||t>tot)return;
+  spaLoad(pg,t,true);
 }
 
 document.addEventListener("keydown",function(e){
@@ -162,10 +274,14 @@ document.addEventListener("keydown",function(e){
     case"c":case"F4":fasTextKey("cyan");break;
     case"ArrowRight":case"PageDown":subNav(1);break;
     case"ArrowLeft":case"PageUp":subNav(-1);break;
-    case"Home":navTo(100,1);break;
+    case"Home":spaLoad(100,1,true);break;
     case"l":toggleLP();break;
     case"x":toggleCRT();break;
   }
+});
+
+window.addEventListener("popstate",function(e){
+  if(e.state&&e.state.page){spaLoad(e.state.page,e.state.sub||1,false);}
 });
 
 document.addEventListener("DOMContentLoaded",function(){
@@ -174,13 +290,21 @@ document.addEventListener("DOMContentLoaded",function(){
   updateDigits("---");
   triggerReveal();
 
+  // Push initial state so popstate works
   var f=document.querySelector(".tt-frame");
-  if(f&&parseInt(f.dataset.page||"0",10)===888){
-    toggleLP();
-    var ref=document.referrer;
-    var back=(ref&&new URL(ref).pathname.startsWith("/p/"))?new URL(ref).pathname:"/p/100";
-    window.location.replace(back);
-    return;
+  if(f){
+    var pg=parseInt(f.dataset.page||"100",10);
+    var sub=parseInt(f.dataset.sub||"1",10);
+    var tot=parseInt(f.dataset.subTotal||"1",10);
+    history.replaceState({page:pg,sub:sub},"",location.pathname);
+    if(pg===888){
+      toggleLP();
+      var ref=document.referrer;
+      var back=(ref&&new URL(ref).pathname.startsWith("/p/"))?new URL(ref).pathname:"/p/100";
+      window.location.replace(back);
+      return;
+    }
+    updateSubNav(sub,tot);
   }
 
   var lpBtn=document.getElementById("tt-lp-btn");
@@ -203,15 +327,15 @@ document.addEventListener("DOMContentLoaded",function(){
 `;
 
 // ---------------------------------------------------------------------------
-// HTML shell builder (Tasks 5, 6, 10)
+// HTML shell builder
 // ---------------------------------------------------------------------------
 
 function buildFastextNav(page: TeletextPage): string {
   const { red, green, yellow, cyan } = page.fastext;
-  const btn = (col: string, num: number, cssCol: string) =>
+  const btn = (col: string, num: number) =>
     `<button class="tt-ft tt-ft-${col}" data-fastext="${col}" data-href="/p/${num}" aria-label="${col.toUpperCase()} key — page ${num}">P${num}</button>`;
   return `<div id="tt-fastext" role="navigation" aria-label="Fastext navigation">
-  ${btn("red", red, "red")}${btn("green", green, "green")}${btn("yellow", yellow, "yellow")}${btn("cyan", cyan, "cyan")}
+  ${btn("red", red)}${btn("green", green)}${btn("yellow", yellow)}${btn("cyan", cyan)}
 </div>`;
 }
 
@@ -229,6 +353,7 @@ function pageShell(
   pageHTML: string,
   page: TeletextPage,
   plainText: string,
+  noticeMsg = "",
 ): string {
   const { number, sub, subTotal } = page;
   const subLabel = subTotal > 1 ? ` (${sub}/${subTotal})` : "";
@@ -239,11 +364,14 @@ function pageShell(
     ? `<button id="tt-next-sub" aria-label="Next sub-page">▶</button>`
     : `<button id="tt-next-sub" disabled aria-label="No next sub-page" aria-disabled="true">▶</button>`;
 
-  // Screen-reader full text alternative
   const escapedPlain = plainText
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;");
+
+  const noticeBanner = noticeMsg
+    ? `<div id="tt-notice" role="alert" style="background:#220;color:#ff0;border:2px solid #ff0;padding:0.3em 0.6em;font-family:monospace;font-size:0.9em;margin-bottom:0.3em">${noticeMsg}</div>`
+    : "";
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -257,6 +385,7 @@ function pageShell(
 <body class="tt-bg">
 <a href="#tt-main" class="sr-only" style="position:absolute;top:0;left:0;z-index:999;padding:0.5em;background:#ff0;color:#000">Skip to content</a>
 <main id="tt-main">
+  ${noticeBanner}
   <div id="tt-screen">
     ${pageHTML}
   </div>
@@ -286,20 +415,32 @@ function pageShell(
 </html>`;
 }
 
-function notInServiceShell(number: number): string {
-  const fakePages = layout({
-    pageNumber: number,
-    title: "PAGE NOT IN SERVICE",
-    body: `Page ${number} is not available.\nReturn to index: press 100 or use HOME key.`,
-    fastext: { red: 100, green: 100, yellow: 100, cyan: 100 },
-    updatedAt: new Date().toISOString(),
+/**
+ * R2.3: when a page does not exist, show page 100 with a PAGE NOT IN SERVICE
+ * notice.  Returns 200 (not 404) so the shell and SPA navigation keep working.
+ */
+async function notInServiceResponse(env: Env, requestedNumber: number): Promise<Response> {
+  const indexPage = await getPage(env, 100, 1);
+  if (!indexPage) {
+    // Fallback: build a bare index layout on the fly
+    const fallback = layout({
+      pageNumber: 100,
+      title: "LAZARUS TELETEXT",
+      body: "Index unavailable.",
+      updatedAt: new Date().toISOString(),
+    })[0]!;
+    return new Response(pageShell(toHTML(fallback), fallback, toPlain(fallback), `PAGE NOT IN SERVICE — page ${requestedNumber} does not exist`), {
+      headers: { "Content-Type": "text/html;charset=UTF-8" },
+    });
+  }
+  const notice = `PAGE NOT IN SERVICE — page ${requestedNumber} does not exist`;
+  return new Response(pageShell(toHTML(indexPage), indexPage, toPlain(indexPage), notice), {
+    headers: { "Content-Type": "text/html;charset=UTF-8" },
   });
-  const page = fakePages[0]!;
-  return pageShell(toHTML(page), page, toPlain(page));
 }
 
 // ---------------------------------------------------------------------------
-// Editor helpers (Task 9)
+// Editor console  (Item 7 / R5.1–R5.3)
 // ---------------------------------------------------------------------------
 
 function checkEditorAuth(request: Request, env: Env): boolean {
@@ -308,9 +449,79 @@ function checkEditorAuth(request: Request, env: Env): boolean {
   return auth === `Bearer ${env.EDITOR_SECRET}`;
 }
 
+/**
+ * GET /editor — served without auth.  The form uses a password field that
+ * stores the secret in sessionStorage.  JS attaches it as a Bearer header on
+ * every fetch to /editor/preview and /editor/publish.
+ */
 function editorShell(msg = "", preview = "", formValues: Record<string, string> = {}): string {
-  const escaped = (s: string) =>
+  const esc = (s: string) =>
     s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+  // Inline script: reads secret from sessionStorage, sends it as Bearer on API calls.
+  const editorScript = `
+(function(){
+var SKEY="tt-editor-secret";
+function getSecret(){return sessionStorage.getItem(SKEY)||"";}
+function setSecret(s){if(s)sessionStorage.setItem(SKEY,s);}
+function showMsg(text,isErr){
+  var el=document.getElementById("ed-msg");
+  if(!el)return;
+  el.textContent=text;el.style.display=text?"block":"none";
+  el.className="msg"+(isErr?" err":"");
+}
+function apiPost(action,formEl,cb){
+  var secret=getSecret();
+  if(!secret){showMsg("Enter your editor secret first.",true);return;}
+  var data=new FormData(formEl);
+  fetch(action,{method:"POST",headers:{Authorization:"Bearer "+secret},body:data})
+    .then(function(r){return r.text().then(function(t){return{ok:r.ok,status:r.status,text:t};});})
+    .then(function(res){cb(res);})
+    .catch(function(e){showMsg("Network error: "+e.message,true);});
+}
+document.addEventListener("DOMContentLoaded",function(){
+  var secretInput=document.getElementById("ed-secret");
+  if(secretInput)secretInput.value=getSecret();
+  var form=document.getElementById("ed-form");
+  var previewBtn=document.getElementById("ed-preview");
+  var publishBtn=document.getElementById("ed-publish");
+  if(secretInput){secretInput.addEventListener("input",function(){setSecret(secretInput.value);});}
+  if(previewBtn&&form){
+    previewBtn.addEventListener("click",function(e){
+      e.preventDefault();
+      setSecret((document.getElementById("ed-secret")||{}).value||"");
+      apiPost("/editor/preview",form,function(res){
+        if(res.status===401){showMsg("Wrong secret — check your editor secret.",true);return;}
+        if(!res.ok){showMsg("Preview error ("+res.status+").",true);return;}
+        var wrap=document.getElementById("ed-preview-wrap");
+        if(wrap){wrap.innerHTML=res.text;wrap.style.display="block";}
+        showMsg("","");
+      });
+    });
+  }
+  if(publishBtn&&form){
+    publishBtn.addEventListener("click",function(e){
+      e.preventDefault();
+      setSecret((document.getElementById("ed-secret")||{}).value||"");
+      apiPost("/editor/publish",form,function(res){
+        if(res.status===401){showMsg("Wrong secret — check your editor secret.",true);return;}
+        if(!res.ok){
+          // Extract message from response HTML
+          var tmp=document.createElement("div");tmp.innerHTML=res.text;
+          var msgEl=tmp.querySelector(".msg");
+          showMsg(msgEl?msgEl.textContent:("Publish error ("+res.status+")."),true);
+          return;
+        }
+        showMsg("Published successfully.","");
+        var wrap=document.getElementById("ed-preview-wrap");
+        if(wrap){wrap.innerHTML="";wrap.style.display="none";}
+      });
+    });
+  }
+});
+})();
+`;
+
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -319,37 +530,46 @@ function editorShell(msg = "", preview = "", formValues: Record<string, string> 
 <title>Lazarus Teletext Editor</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
-body{background:#111;color:#0f0;font-family:monospace;padding:1rem}
+body{background:#111;color:#0f0;font-family:monospace;padding:1rem;max-width:60rem}
 h1{color:#0ff;margin-bottom:1rem}
 label{display:block;margin-top:0.75rem;color:#8f8}
-input,textarea,select{background:#000;color:#0f0;border:1px solid #0f0;padding:0.3rem;width:100%;font-family:monospace;font-size:0.9em}
+input,textarea{background:#000;color:#0f0;border:1px solid #0f0;padding:0.3rem;width:100%;font-family:monospace;font-size:0.9em}
+input[type=password]{letter-spacing:0.1em}
 textarea{resize:vertical;min-height:8rem}
 button{margin-top:0.75rem;background:#0f0;color:#000;border:none;padding:0.4rem 1rem;cursor:pointer;font-family:monospace;font-weight:bold;margin-right:0.5rem}
 button:hover{background:#0a0}
-.msg{margin-top:0.5rem;padding:0.4rem;background:#220;color:#ff0;border:1px solid #ff0}
+.msg{display:none;margin-top:0.5rem;padding:0.4rem;background:#220;color:#ff0;border:1px solid #ff0}
 .err{background:#200;color:#f00;border-color:#f00}
-#preview-wrap{margin-top:1.5rem;border:1px solid #0f0;padding:0.5rem}
-#preview-wrap h2{color:#0ff;margin-bottom:0.5rem}
+#ed-preview-wrap{display:none;margin-top:1.5rem;border:1px solid #0f0;padding:0.5rem}
+#ed-preview-wrap h2{color:#0ff;margin-bottom:0.5rem}
+small{color:#888;display:block;margin-top:0.25rem}
 </style>
 </head>
 <body>
 <h1>LAZARUS TELETEXT — EDITOR</h1>
-${msg ? `<div class="msg${msg.startsWith("ERR") ? " err" : ""}">${escaped(msg)}</div>` : ""}
-<form method="POST" action="/editor/preview">
+<div id="ed-msg" class="msg"></div>
+<form id="ed-form" autocomplete="off">
+  <label for="ed-secret">Editor secret
+    <small>Stored in sessionStorage only — never sent on page load</small>
+  </label>
+  <input type="password" id="ed-secret" name="_secret" autocomplete="current-password">
   <label for="ed-page">Page number (100–899)</label>
-  <input type="number" id="ed-page" name="page" min="100" max="899" required value="${escaped(formValues.page ?? "601")}">
+  <input type="number" id="ed-page" name="page" min="100" max="899" required value="${esc(formValues.page ?? "601")}">
   <label for="ed-title">Title (≤40 chars)</label>
-  <input type="text" id="ed-title" name="title" maxlength="40" required value="${escaped(formValues.title ?? "")}">
-  <label for="ed-body">Body text</label>
-  <textarea id="ed-body" name="body" required>${escaped(formValues.body ?? "")}</textarea>
-  <label for="ed-source">Source citation (required for clinical pages)</label>
-  <input type="text" id="ed-source" name="source" value="${escaped(formValues.source ?? "")}">
-  <label for="ed-editor">Your name</label>
-  <input type="text" id="ed-editor" name="editor" required value="${escaped(formValues.editor ?? "")}">
-  <button type="submit">PREVIEW</button>
-  <button type="submit" formaction="/editor/publish" formmethod="POST">PUBLISH</button>
+  <input type="text" id="ed-title" name="title" maxlength="40" required value="${esc(formValues.title ?? "")}">
+  <label for="ed-body">Body text (use blank lines to separate sections)</label>
+  <textarea id="ed-body" name="body" required>${esc(formValues.body ?? "")}</textarea>
+  <label for="ed-source">Source citation
+    <small>Required for pages 300–499 (clinical / immunisation)</small>
+  </label>
+  <input type="text" id="ed-source" name="source" value="${esc(formValues.source ?? "")}">
+  <label for="ed-editor">Your name (R5.3 — recorded with every publish)</label>
+  <input type="text" id="ed-editor" name="editor" required value="${esc(formValues.editor ?? "")}">
+  <button type="button" id="ed-preview">PREVIEW</button>
+  <button type="button" id="ed-publish">PUBLISH</button>
 </form>
-${preview ? `<div id="preview-wrap"><h2>PREVIEW</h2>${preview}</div>` : ""}
+<div id="ed-preview-wrap"><h2>PREVIEW</h2></div>
+<script>${editorScript}</script>
 </body>
 </html>`;
 }
@@ -361,17 +581,16 @@ async function handleEditorPreview(request: Request, env: Env): Promise<Response
   const form = await request.formData().catch(() => null);
   if (!form) return new Response("Bad request", { status: 400 });
 
-  const page = parseInt(form.get("page")?.toString() ?? "601", 10);
+  const pageNum = parseInt(form.get("page")?.toString() ?? "601", 10);
   const title = form.get("title")?.toString() ?? "";
   const body = form.get("body")?.toString() ?? "";
-  const source = form.get("source")?.toString() ?? undefined;
+  const source = form.get("source")?.toString() || undefined;
   const editor = form.get("editor")?.toString() ?? "unknown";
 
-  const pages = layout({ pageNumber: page, title, body, source, updatedAt: new Date().toISOString() });
-  const previewHTML = pages.map((p) => `<div style="margin-bottom:0.5rem">${toHTML(p)}</div>`).join("");
-  const formValues = { page: String(page), title, body, source: source ?? "", editor };
+  const teletextPages = layout({ pageNumber: pageNum, title, body, source, updatedAt: new Date().toISOString() });
+  const previewHTML = teletextPages.map((p) => `<div style="margin-bottom:0.5rem">${toHTML(p)}</div>`).join("");
 
-  return new Response(editorShell("", previewHTML, formValues), {
+  return new Response(previewHTML, {
     headers: { "Content-Type": "text/html;charset=UTF-8" },
   });
 }
@@ -381,9 +600,9 @@ async function handleEditorPublish(request: Request, env: Env): Promise<Response
     return new Response("Unauthorized", { status: 401, headers: { "WWW-Authenticate": "Bearer" } });
   }
   if (!env.DB) {
-    return new Response(editorShell("ERR: Database not available (503). Cannot publish without D1."), {
+    return new Response(JSON.stringify({ error: "Database not available. Cannot publish without D1." }), {
       status: 503,
-      headers: { "Content-Type": "text/html;charset=UTF-8" },
+      headers: { "Content-Type": "application/json" },
     });
   }
 
@@ -393,53 +612,50 @@ async function handleEditorPublish(request: Request, env: Env): Promise<Response
   const pageNum = parseInt(form.get("page")?.toString() ?? "601", 10);
   const title = form.get("title")?.toString() ?? "";
   const body = form.get("body")?.toString() ?? "";
-  const source = form.get("source")?.toString() ?? undefined;
-  const editorName = form.get("editor")?.toString() ?? "unknown";
+  const source = form.get("source")?.toString() || undefined;
+  const editorName = form.get("editor")?.toString() ?? "";
 
   if (!title || !body) {
-    return new Response(editorShell("ERR: Title and body are required.", "", {
-      page: String(pageNum), title, body, source: source ?? "", editor: editorName,
-    }), { status: 400, headers: { "Content-Type": "text/html;charset=UTF-8" } });
+    return new Response(JSON.stringify({ error: "Title and body are required." }), {
+      status: 400, headers: { "Content-Type": "application/json" },
+    });
+  }
+  if (!editorName) {
+    return new Response(JSON.stringify({ error: "Editor name is required (R5.3)." }), {
+      status: 400, headers: { "Content-Type": "application/json" },
+    });
+  }
+  // R5.3: clinical pages (300–499) must have a source citation.
+  if (pageNum >= 300 && pageNum <= 499 && !source) {
+    return new Response(JSON.stringify({ error: "Source citation is required for clinical pages (300–499) — R5.3." }), {
+      status: 400, headers: { "Content-Type": "application/json" },
+    });
   }
 
   const now = new Date().toISOString();
   const bulletinId = crypto.randomUUID();
   const teletextPages = layout({ pageNumber: pageNum, title, body, source, updatedAt: now });
 
-  // Insert bulletin record
   await env.DB.prepare(
     "INSERT INTO bulletins (id, page, title, body, source, editor, published_at) VALUES (?,?,?,?,?,?,?)",
-  )
-    .bind(bulletinId, pageNum, title, body, source ?? null, editorName, now)
-    .run();
+  ).bind(bulletinId, pageNum, title, body, source ?? null, editorName, now).run();
 
-  // Insert/replace each subpage into pages table
   for (const p of teletextPages) {
     const plain = toPlain(p);
     await env.DB.prepare(
       "INSERT OR REPLACE INTO pages (number, sub, rows, plain, source, fastext, updated_at) VALUES (?,?,?,?,?,?,?)",
-    )
-      .bind(
-        p.number,
-        p.sub,
-        JSON.stringify(p.rows),
-        plain,
-        p.source ?? null,
-        JSON.stringify(p.fastext),
-        now,
-      )
-      .run();
+    ).bind(
+      p.number, p.sub, JSON.stringify(p.rows), plain,
+      p.source ?? null, JSON.stringify(p.fastext), now,
+    ).run();
   }
 
-  // Insert audit record
   await env.DB.prepare(
     "INSERT INTO audit (id, bulletin_id, page, editor, source, published_at) VALUES (?,?,?,?,?,?)",
-  )
-    .bind(crypto.randomUUID(), bulletinId, pageNum, editorName, source ?? null, now)
-    .run();
+  ).bind(crypto.randomUUID(), bulletinId, pageNum, editorName, source ?? null, now).run();
 
-  return new Response(editorShell(`OK: Page ${pageNum} published (${teletextPages.length} subpage(s)) at ${now}.`), {
-    headers: { "Content-Type": "text/html;charset=UTF-8" },
+  return new Response(JSON.stringify({ ok: true, page: pageNum, subpages: teletextPages.length, publishedAt: now }), {
+    headers: { "Content-Type": "application/json" },
   });
 }
 
@@ -457,25 +673,39 @@ export default {
       return Response.json({ ok: true, version: VERSION, storage: env.DB ? "d1" : "seed" });
     }
 
-    // Editor routes (Task 9)
-    if (pathname === "/editor") {
-      if (request.method === "GET") {
-        if (!checkEditorAuth(request, env)) {
-          return new Response("Unauthorized", {
-            status: 401,
-            headers: { "WWW-Authenticate": "Bearer", "Content-Type": "text/plain" },
-          });
-        }
-        return new Response(editorShell(), {
-          headers: { "Content-Type": "text/html;charset=UTF-8" },
-        });
-      }
+    // GET /editor — served without auth (password prompt in the page)
+    if (pathname === "/editor" && request.method === "GET") {
+      return new Response(editorShell(), {
+        headers: { "Content-Type": "text/html;charset=UTF-8" },
+      });
     }
+
+    // POST /editor/preview — requires Bearer
     if (pathname === "/editor/preview" && request.method === "POST") {
       return handleEditorPreview(request, env);
     }
+
+    // POST /editor/publish — requires Bearer
     if (pathname === "/editor/publish" && request.method === "POST") {
       return handleEditorPublish(request, env);
+    }
+
+    // GET /api/page/:page[/:sub]  — compact JSON for SPA navigation (R4.3)
+    const apiMatch = pathname.match(/^\/api\/page\/(\d+)(?:\/(\d+))?$/);
+    if (apiMatch && request.method === "GET") {
+      const number = parseInt(apiMatch[1] ?? "100", 10);
+      const sub = parseInt(apiMatch[2] ?? "1", 10);
+      const page = await getPage(env, number, sub);
+      if (!page) {
+        return Response.json({ error: "PAGE NOT IN SERVICE" }, { status: 404 });
+      }
+      const body = JSON.stringify(toApiResponse(page));
+      return new Response(body, {
+        headers: {
+          "Content-Type": "application/json;charset=UTF-8",
+          "Cache-Control": "public,max-age=60",
+        },
+      });
     }
 
     // GET /p/:page[/:sub]
@@ -484,11 +714,9 @@ export default {
       const number = parseInt(pageMatch[1] ?? "100", 10);
       const sub = parseInt(pageMatch[2] ?? "1", 10);
       const page = await getPage(env, number, sub);
+      // R2.3: unknown page → show page 100 with PAGE NOT IN SERVICE notice
       if (!page) {
-        return new Response(notInServiceShell(number), {
-          status: 404,
-          headers: { "Content-Type": "text/html;charset=UTF-8" },
-        });
+        return notInServiceResponse(env, number);
       }
       const plain = toPlain(page);
       return new Response(pageShell(toHTML(page), page, plain), {
@@ -503,6 +731,8 @@ export default {
       const sub = parseInt(txtMatch[2] ?? "1", 10);
       const page = await getPage(env, number, sub);
       if (!page) {
+        // R4.1 txt: 404 with plain message is acceptable (instruction item 3 only
+        // requires the web UI to show page 100)
         return new Response("PAGE NOT IN SERVICE", {
           status: 404,
           headers: { "Content-Type": "text/plain;charset=UTF-8" },
@@ -518,8 +748,7 @@ export default {
       });
     }
 
-    // POST /sms  — Africa's Talking inbound webhook (Task 8)
-    // Form-encoded fields: from, to, text, date, id, linkId (optional)
+    // POST /sms  — Africa's Talking inbound webhook
     if (pathname === "/sms" && request.method === "POST") {
       let rawText = "";
       const ct = request.headers.get("Content-Type") ?? "";
@@ -527,13 +756,10 @@ export default {
         const formData = await request.formData().catch(() => null);
         rawText = formData?.get("text")?.toString() ?? "";
       } else {
-        // Fallback: try form-decode body directly
-        const body = await request.text().catch(() => "");
-        const params = new URLSearchParams(body);
-        rawText = params.get("text") ?? "";
+        const bodyText = await request.text().catch(() => "");
+        rawText = new URLSearchParams(bodyText).get("text") ?? "";
       }
 
-      // Accept "PAGE 301", "PAGE 301 2", "301", "301 2"
       const match = rawText.trim().match(/(?:page\s+)?(\d{3})(?:\s+(\d+))?/i);
       let number = 100;
       let sub = 1;
@@ -547,23 +773,8 @@ export default {
           headers: { "Content-Type": "text/plain;charset=UTF-8" },
         });
       }
-      const segments = toSMS(page);
-      return new Response(segments.join(""), {
+      return new Response(toSMS(page).join(""), {
         headers: { "Content-Type": "text/plain;charset=UTF-8" },
-      });
-    }
-
-    // GET /api/page/:page[/:sub]
-    const apiMatch = pathname.match(/^\/api\/page\/(\d+)(?:\/(\d+))?$/);
-    if (apiMatch && request.method === "GET") {
-      const number = parseInt(apiMatch[1] ?? "100", 10);
-      const sub = parseInt(apiMatch[2] ?? "1", 10);
-      const page = await getPage(env, number, sub);
-      if (!page) {
-        return Response.json({ error: "PAGE NOT IN SERVICE" }, { status: 404 });
-      }
-      return Response.json(page, {
-        headers: { "Cache-Control": "public,max-age=60" },
       });
     }
 

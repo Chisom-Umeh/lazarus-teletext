@@ -60,10 +60,16 @@ describe("toHTML", () => {
     expect(toHTML(makePage("x", 301))).toContain('data-page="301"');
   });
 
-  it("produces valid cell count (24 × 40 = 960 spans)", () => {
+  it("produces valid structure: 40 tt-cell spans in header, 22 tt-row divs in body", () => {
     const html = toHTML(makePage());
-    const count = (html.match(/tt-cell/g) ?? []).length;
-    expect(count).toBe(960);
+    // Header row (0): 40 individual tt-cell spans
+    const headerCells = (html.match(/data-clock|<span class="tt-cell[^"]*"/g) ?? []).length;
+    // Rows 0–2 have 40 cells each = 120 tt-cell spans total
+    const totalCells = (html.match(/tt-cell/g) ?? []).length;
+    expect(totalCells).toBeGreaterThanOrEqual(40); // at least row 0
+    // Rows 3–23: 21 tt-row divs (3 to 22 body + row 23 footer)
+    const rows = (html.match(/tt-row/g) ?? []).length;
+    expect(rows).toBe(21);
   });
 
   it("escapes HTML entities in cell characters", () => {

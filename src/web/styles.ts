@@ -25,11 +25,11 @@ body{min-height:100vh;display:flex;flex-direction:column;align-items:center;
   line-height:1;
 }
 
-/* ── Teletext frame: 40 cols × 24 rows CSS grid ───────────────────────── */
+/* ── Teletext frame: 40 cols × 24 rows ───────────────────────────────── */
+/* Row 0 and rows 1-2 use individual .tt-cell spans in a CSS grid.       */
+/* Rows 3-23 use .tt-row divs (white-space:pre, monospace, 40 chars).    */
 .tt-frame{
-  display:grid;
-  grid-template-columns:repeat(40,1ch);
-  grid-template-rows:repeat(24,1.2em);
+  display:block;
   font-family:"Bedstead",monospace;
   font-size:clamp(10px,2.1vw,18px);
   letter-spacing:0;
@@ -37,22 +37,31 @@ body{min-height:100vh;display:flex;flex-direction:column;align-items:center;
   width:max-content;
   /* accessibility: the aria-label carries full page text */
 }
-
-/* ── Cell ─────────────────────────────────────────────────────────────── */
-.tt-cell{
+/* The header row (row 0) and title rows (1-2) are inline — grid them */
+.tt-frame > .tt-cell,
+.tt-frame > .tt-dh {
   display:inline-block;
   white-space:pre;
   overflow:hidden;
-  line-height:1.2em;
 }
-.tt-dh{
-  line-height:2.4em;
-  font-size:1.5em;
-  grid-row:span 2;
+/* Body / footer rows */
+.tt-row{
+  display:block;
+  white-space:pre;
+  overflow:hidden;
+  line-height:1.2em;
+  min-height:1.2em;
+  color:#fff;
+  background:#000;
 }
 /* Flash animation */
 @keyframes tt-blink{0%,49%{opacity:1}50%,100%{opacity:0}}
 .tt-flash{animation:tt-blink 1s step-end infinite}
+/* Double-height spans in title rows */
+.tt-dh{
+  line-height:2.4em;
+  font-size:1.5em;
+}
 
 /* ── CRT effects (class .tt-crt on <html>) ────────────────────────────── */
 .tt-crt #tt-screen::after{
@@ -151,13 +160,17 @@ body{min-height:100vh;display:flex;flex-direction:column;align-items:center;
   background:#00c!important;color:#fff!important;
 }
 
-/* ── Screen-reader utility ───────────────────────────────────────────────*/
+/* ── Misc ─────────────────────────────────────────────────────────────── */
 .sr-only{
   position:absolute;width:1px;height:1px;padding:0;margin:-1px;
   overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0;
 }
 
-/* ── Misc ─────────────────────────────────────────────────────────────── */
+/* Clock cells carry data-clock for JS ticking */
+[data-clock]{
+  /* no special layout — each is an ordinary 1-ch cell */
+}
+
 .tt-bg{background:#000}
 a{color:inherit;text-decoration:none}
 `;

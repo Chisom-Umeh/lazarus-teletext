@@ -1,0 +1,8 @@
+{
+  "pageNumber": 500,
+  "title": "DRUG & VACCINE STOCK",
+  "body": "SAMPLE -- NOT REAL DATA\nSource: none (demo)\n\nLGA         OPV   PENTA  PCV\n------      ---   -----  ---\nSample A    OK    LOW    OK\nSample B    OK    OK     LOW\nSample C    LOW   OK     OK\n\nReal stock data must come from\nyour LMIS officer with date.\n\nP400 for immunisation schedule.",
+  "source": "none (demo)",
+  "fastext": { "red": 100, "green": 400, "yellow": 600, "cyan": 888 },
+  "updatedAt": "2024-01-01T00:00:00Z"
+}
