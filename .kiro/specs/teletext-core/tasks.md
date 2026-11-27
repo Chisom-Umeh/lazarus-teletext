@@ -1,9 +1,9 @@
 # Tasks — Lazarus Teletext core
 
-- [ ] 1. Scaffold Worker + D1 + Vitest + Biome; `/health` route. _R4_
-- [ ] 2. Page model and `layout()` with wrapping, subpages, header/footer. _R1.1–R1.3_
-- [ ] 3. Property-based tests for layout (no text lost, ≤40 cols, ≤1 KB). _R1.4–R1.5_
-- [ ] 4. Serialisers: HTML, plain, SMS, edit.tf. _R4.1–R4.2_
+- [x] 1. Scaffold Worker + D1 + Vitest + Biome; `/health` route. _R4_
+- [x] 2. Page model and `layout()` with wrapping, subpages, header/footer. _R1.1–R1.3_
+- [x] 3. Property-based tests for layout (no text lost, ≤40 cols, ≤1 KB). _R1.4–R1.5_
+- [x] 4. Serialisers: HTML, plain, SMS, edit.tf. _R4.1–R4.2_
 - [ ] 5. Browser renderer with Bedstead font, CRT effects toggle, reduced motion. _R6_
 - [ ] 6. Remote-control keypad, 3-digit entry with rolling search counter, fastext. _R2_
 - [ ] 7. Seed content: 100 index, 300-series danger-sign cards (WHO IMCI 2014 / WHO ANC 2016) with source lines, 400 NPI schedule with source, 200-series SAMPLE outbreak pages. _R3_
