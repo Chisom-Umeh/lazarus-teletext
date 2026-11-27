@@ -3,24 +3,29 @@
  *
  * Routes:
  *   GET  /health          → 200 JSON  { ok: true, version }
- *   GET  /p/:page         → HTML teletext frame
- *   GET  /txt/:page       → plain text ≤1 KB
- *   POST /sms             → Africa's Talking webhook
- *   GET  /api/page/:page  → JSON page data
+ *   GET  /p/:page[/:sub]  → HTML teletext frame (full shell with renderer)
+ *   GET  /txt/:page[/:sub]→ plain text ≤1 KB
+ *   POST /sms             → Africa's Talking inbound webhook
+ *   GET  /api/page/:page[/:sub] → JSON page data
+ *   GET  /editor          → editor console (Bearer auth via EDITOR_SECRET)
+ *   POST /editor/preview  → preview rendered HTML
+ *   POST /editor/publish  → publish bulletin to D1
+ *   GET  /p/888           → toggles large-print mode (redirect back)
  *   *                     → redirect to /p/100
  */
 
 import { layout } from "../teletext/layout.ts";
 import { type TeletextPage } from "../teletext/model.ts";
 import { toHTML, toPlain, toSMS } from "../teletext/serialisers.ts";
-import { getSeedPage } from "../teletext/seed.ts";
+import { getSeedPage, getSeedAllSubpages } from "../teletext/seed.ts";
+import { TELETEXT_CSS } from "../web/styles.ts";
 
 export interface Env {
   DB?: D1Database;
   EDITOR_SECRET?: string;
 }
 
-const VERSION = "0.1.0";
+const VERSION = "0.2.0";
 
 // ---------------------------------------------------------------------------
 // D1 helpers
@@ -46,7 +51,6 @@ async function getPageFromDB(
 
   if (!row) return null;
 
-  // Count total subpages
   const countRow = await db
     .prepare("SELECT COUNT(*) as n FROM pages WHERE number = ?")
     .bind(number)
@@ -69,56 +73,374 @@ async function getPageFromDB(
   };
 }
 
-/** Fetch a page from D1 or fall back to seed data. */
+/** Fetch a page from D1 (D1 published pages override seed) or fall back to seed. */
 async function getPage(
   env: Env,
   number: number,
   sub = 1,
 ): Promise<TeletextPage | null> {
   if (env.DB) {
-    return getPageFromDB(env.DB, number, sub);
+    const dbPage = await getPageFromDB(env.DB, number, sub);
+    if (dbPage) return dbPage;
   }
   return getSeedPage(number, sub) ?? null;
 }
 
 // ---------------------------------------------------------------------------
-// HTML shell
+// Inline client-side script (Tasks 5 & 6)
 // ---------------------------------------------------------------------------
 
-function pageShell(pageHTML: string, pageNumber: number, sub: number, subTotal: number): string {
+/** Minimal client script: clock, CRT, large-print, keypad, fastext, 888 toggle. */
+const CLIENT_SCRIPT = `
+(function(){
+"use strict";
+var LP_KEY="tt-lp",CRT_KEY="tt-crt";
+
+function padZ(n){return String(n).padStart(2,"0")}
+function clockStr(){var d=new Date();return padZ(d.getHours())+":"+padZ(d.getMinutes())+":"+padZ(d.getSeconds())}
+function tickClock(){
+  document.querySelectorAll("[data-clock]").forEach(function(el){el.textContent=clockStr()});
+}
+
+function isLP(){return localStorage.getItem(LP_KEY)==="1"}
+function applyLP(on){
+  document.documentElement.classList.toggle("tt-large-print",on);
+  var btn=document.getElementById("tt-lp-btn");
+  if(btn){btn.textContent=on?"NORMAL MODE":"LARGE PRINT";btn.setAttribute("aria-pressed",String(on));}
+}
+function toggleLP(){var n=!isLP();localStorage.setItem(LP_KEY,n?"1":"0");applyLP(n);}
+
+function motionOK(){return !window.matchMedia("(prefers-reduced-motion:reduce)").matches}
+function isCRT(){var s=localStorage.getItem(CRT_KEY);return s!==null?s==="1":motionOK()}
+function applyCRT(on){
+  document.documentElement.classList.toggle("tt-crt",on);
+  var btn=document.getElementById("tt-crt-btn");
+  if(btn){btn.textContent=on?"CRT OFF":"CRT ON";btn.setAttribute("aria-pressed",String(on));}
+}
+function toggleCRT(){var n=!isCRT();localStorage.setItem(CRT_KEY,n?"1":"0");applyCRT(n);}
+
+var digitBuf="",rollTimer=null;
+function updateDigits(d){
+  var el=document.getElementById("tt-digit-display");
+  if(el){el.textContent=d.padEnd(3,"-");el.setAttribute("aria-label","Entering page: "+d);}
+}
+function navTo(page,sub){window.location.href="/p/"+page+(sub>1?"/"+sub:"");}
+function handleDigit(d){
+  digitBuf+=d;updateDigits(digitBuf);
+  if(rollTimer)clearTimeout(rollTimer);
+  if(digitBuf.length>=3){
+    var t=parseInt(digitBuf,10);digitBuf="";updateDigits("---");
+    setTimeout(function(){navTo(t,1);},150);
+  } else {
+    rollTimer=setTimeout(function(){digitBuf="";updateDigits("---");},2500);
+  }
+}
+function fasTextKey(col){
+  var btn=document.querySelector("[data-fastext=\\""+col+"\\"]");
+  if(btn){var h=btn.getAttribute("data-href");if(h)window.location.href=h;}
+}
+function subNav(delta){
+  var f=document.querySelector(".tt-frame");
+  if(!f)return;
+  var pg=parseInt(f.dataset.page||"100",10);
+  var sub=parseInt(f.dataset.sub||"1",10);
+  var tot=parseInt(f.dataset.subTotal||"1",10);
+  var t=sub+delta;if(t<1||t>tot)return;navTo(pg,t);
+}
+function triggerReveal(){
+  var s=document.getElementById("tt-screen");
+  if(!s)return;s.classList.remove("tt-reveal");void s.offsetWidth;s.classList.add("tt-reveal");
+}
+
+document.addEventListener("keydown",function(e){
+  if(e.target instanceof HTMLInputElement||e.target instanceof HTMLTextAreaElement)return;
+  if(e.key>="0"&&e.key<="9"){e.preventDefault();handleDigit(e.key);return;}
+  switch(e.key){
+    case"r":case"F1":fasTextKey("red");break;
+    case"g":case"F2":fasTextKey("green");break;
+    case"y":case"F3":fasTextKey("yellow");break;
+    case"c":case"F4":fasTextKey("cyan");break;
+    case"ArrowRight":case"PageDown":subNav(1);break;
+    case"ArrowLeft":case"PageUp":subNav(-1);break;
+    case"Home":navTo(100,1);break;
+    case"l":toggleLP();break;
+    case"x":toggleCRT();break;
+  }
+});
+
+document.addEventListener("DOMContentLoaded",function(){
+  applyLP(isLP());applyCRT(isCRT());
+  tickClock();setInterval(tickClock,1000);
+  updateDigits("---");
+  triggerReveal();
+
+  var f=document.querySelector(".tt-frame");
+  if(f&&parseInt(f.dataset.page||"0",10)===888){
+    toggleLP();
+    var ref=document.referrer;
+    var back=(ref&&new URL(ref).pathname.startsWith("/p/"))?new URL(ref).pathname:"/p/100";
+    window.location.replace(back);
+    return;
+  }
+
+  var lpBtn=document.getElementById("tt-lp-btn");
+  if(lpBtn)lpBtn.addEventListener("click",toggleLP);
+  var crtBtn=document.getElementById("tt-crt-btn");
+  if(crtBtn)crtBtn.addEventListener("click",toggleCRT);
+
+  document.querySelectorAll("[data-digit]").forEach(function(btn){
+    btn.addEventListener("click",function(){handleDigit(btn.dataset.digit||"");});
+  });
+  document.querySelectorAll("[data-fastext]").forEach(function(btn){
+    btn.addEventListener("click",function(){fasTextKey(btn.dataset.fastext);});
+  });
+  var prev=document.getElementById("tt-prev-sub");
+  if(prev)prev.addEventListener("click",function(){subNav(-1);});
+  var next=document.getElementById("tt-next-sub");
+  if(next)next.addEventListener("click",function(){subNav(1);});
+});
+})();
+`;
+
+// ---------------------------------------------------------------------------
+// HTML shell builder (Tasks 5, 6, 10)
+// ---------------------------------------------------------------------------
+
+function buildFastextNav(page: TeletextPage): string {
+  const { red, green, yellow, cyan } = page.fastext;
+  const btn = (col: string, num: number, cssCol: string) =>
+    `<button class="tt-ft tt-ft-${col}" data-fastext="${col}" data-href="/p/${num}" aria-label="${col.toUpperCase()} key — page ${num}">P${num}</button>`;
+  return `<div id="tt-fastext" role="navigation" aria-label="Fastext navigation">
+  ${btn("red", red, "red")}${btn("green", green, "green")}${btn("yellow", yellow, "yellow")}${btn("cyan", cyan, "cyan")}
+</div>`;
+}
+
+function buildKeypad(): string {
+  const digits = ["1","2","3","4","5","6","7","8","9","","0",""];
+  const keys = digits.map((d) =>
+    d
+      ? `<button class="tt-key" data-digit="${d}" aria-label="digit ${d}">${d}</button>`
+      : `<span class="tt-key" aria-hidden="true">&nbsp;</span>`,
+  ).join("");
+  return `<div id="tt-keypad" role="group" aria-label="Page number keypad">${keys}</div>`;
+}
+
+function pageShell(
+  pageHTML: string,
+  page: TeletextPage,
+  plainText: string,
+): string {
+  const { number, sub, subTotal } = page;
+  const subLabel = subTotal > 1 ? ` (${sub}/${subTotal})` : "";
+  const prevBtn = sub > 1
+    ? `<button id="tt-prev-sub" aria-label="Previous sub-page">◀</button>`
+    : `<button id="tt-prev-sub" disabled aria-label="No previous sub-page" aria-disabled="true">◀</button>`;
+  const nextBtn = sub < subTotal
+    ? `<button id="tt-next-sub" aria-label="Next sub-page">▶</button>`
+    : `<button id="tt-next-sub" disabled aria-label="No next sub-page" aria-disabled="true">▶</button>`;
+
+  // Screen-reader full text alternative
+  const escapedPlain = plainText
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Lazarus Teletext — Page ${pageNumber}</title>
-<meta name="description" content="Lazarus Teletext public-health bulletin service, page ${pageNumber}.">
-<link rel="stylesheet" href="/static/teletext.css">
+<title>Lazarus Teletext — Page ${number}${subLabel}</title>
+<meta name="description" content="Lazarus Teletext public-health bulletin service, page ${number}.">
+<style>${TELETEXT_CSS}</style>
 </head>
 <body class="tt-bg">
-<main>
-${pageHTML}
-<nav class="tt-nav" aria-label="Page navigation">
-  <span class="tt-sub">Page ${pageNumber}${subTotal > 1 ? ` (${sub}/${subTotal})` : ""}</span>
-</nav>
+<a href="#tt-main" class="sr-only" style="position:absolute;top:0;left:0;z-index:999;padding:0.5em;background:#ff0;color:#000">Skip to content</a>
+<main id="tt-main">
+  <div id="tt-screen">
+    ${pageHTML}
+  </div>
+  <!-- Screen-reader alternative (hidden visually) -->
+  <div class="sr-only" role="region" aria-label="Page ${number} plain text alternative">
+    <pre>${escapedPlain}</pre>
+  </div>
+  <nav id="tt-nav" aria-label="Teletext controls">
+    <div class="tt-subpages" aria-label="Sub-page navigation">
+      ${prevBtn}
+      <span>Page ${number}${subLabel}</span>
+      ${nextBtn}
+    </div>
+    <div>
+      <span id="tt-digit-display" role="status" aria-live="polite" aria-label="Page number entry">---</span>
+      ${buildKeypad()}
+    </div>
+    ${buildFastextNav(page)}
+    <div style="display:flex;gap:4px;margin-top:0.25rem">
+      <button id="tt-lp-btn" class="tt-mode-btn" aria-pressed="false" title="Toggle large-print mode (key: l)">LARGE PRINT</button>
+      <button id="tt-crt-btn" class="tt-mode-btn" aria-pressed="false" title="Toggle CRT effect (key: x)">CRT ON</button>
+    </div>
+  </nav>
 </main>
-<script src="/static/teletext.js" defer></script>
+<script>${CLIENT_SCRIPT}</script>
 </body>
 </html>`;
 }
 
-function notInServicePage(number: number): string {
-  const { toHTML: _toHTML, toPlain: _toPlain } = { toHTML, toPlain };
-  const fake = layout({
+function notInServiceShell(number: number): string {
+  const fakePages = layout({
     pageNumber: number,
     title: "PAGE NOT IN SERVICE",
-    body: `Page ${number} is not available.\nReturn to index: press 100.`,
+    body: `Page ${number} is not available.\nReturn to index: press 100 or use HOME key.`,
     fastext: { red: 100, green: 100, yellow: 100, cyan: 100 },
     updatedAt: new Date().toISOString(),
   });
-  const page = fake[0];
-  if (!page) return "<p>Page not found.</p>";
-  return pageShell(toHTML(page), number, 1, 1);
+  const page = fakePages[0]!;
+  return pageShell(toHTML(page), page, toPlain(page));
+}
+
+// ---------------------------------------------------------------------------
+// Editor helpers (Task 9)
+// ---------------------------------------------------------------------------
+
+function checkEditorAuth(request: Request, env: Env): boolean {
+  if (!env.EDITOR_SECRET) return false;
+  const auth = request.headers.get("Authorization") ?? "";
+  return auth === `Bearer ${env.EDITOR_SECRET}`;
+}
+
+function editorShell(msg = "", preview = "", formValues: Record<string, string> = {}): string {
+  const escaped = (s: string) =>
+    s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lazarus Teletext Editor</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#111;color:#0f0;font-family:monospace;padding:1rem}
+h1{color:#0ff;margin-bottom:1rem}
+label{display:block;margin-top:0.75rem;color:#8f8}
+input,textarea,select{background:#000;color:#0f0;border:1px solid #0f0;padding:0.3rem;width:100%;font-family:monospace;font-size:0.9em}
+textarea{resize:vertical;min-height:8rem}
+button{margin-top:0.75rem;background:#0f0;color:#000;border:none;padding:0.4rem 1rem;cursor:pointer;font-family:monospace;font-weight:bold;margin-right:0.5rem}
+button:hover{background:#0a0}
+.msg{margin-top:0.5rem;padding:0.4rem;background:#220;color:#ff0;border:1px solid #ff0}
+.err{background:#200;color:#f00;border-color:#f00}
+#preview-wrap{margin-top:1.5rem;border:1px solid #0f0;padding:0.5rem}
+#preview-wrap h2{color:#0ff;margin-bottom:0.5rem}
+</style>
+</head>
+<body>
+<h1>LAZARUS TELETEXT — EDITOR</h1>
+${msg ? `<div class="msg${msg.startsWith("ERR") ? " err" : ""}">${escaped(msg)}</div>` : ""}
+<form method="POST" action="/editor/preview">
+  <label for="ed-page">Page number (100–899)</label>
+  <input type="number" id="ed-page" name="page" min="100" max="899" required value="${escaped(formValues.page ?? "601")}">
+  <label for="ed-title">Title (≤40 chars)</label>
+  <input type="text" id="ed-title" name="title" maxlength="40" required value="${escaped(formValues.title ?? "")}">
+  <label for="ed-body">Body text</label>
+  <textarea id="ed-body" name="body" required>${escaped(formValues.body ?? "")}</textarea>
+  <label for="ed-source">Source citation (required for clinical pages)</label>
+  <input type="text" id="ed-source" name="source" value="${escaped(formValues.source ?? "")}">
+  <label for="ed-editor">Your name</label>
+  <input type="text" id="ed-editor" name="editor" required value="${escaped(formValues.editor ?? "")}">
+  <button type="submit">PREVIEW</button>
+  <button type="submit" formaction="/editor/publish" formmethod="POST">PUBLISH</button>
+</form>
+${preview ? `<div id="preview-wrap"><h2>PREVIEW</h2>${preview}</div>` : ""}
+</body>
+</html>`;
+}
+
+async function handleEditorPreview(request: Request, env: Env): Promise<Response> {
+  if (!checkEditorAuth(request, env)) {
+    return new Response("Unauthorized", { status: 401, headers: { "WWW-Authenticate": "Bearer" } });
+  }
+  const form = await request.formData().catch(() => null);
+  if (!form) return new Response("Bad request", { status: 400 });
+
+  const page = parseInt(form.get("page")?.toString() ?? "601", 10);
+  const title = form.get("title")?.toString() ?? "";
+  const body = form.get("body")?.toString() ?? "";
+  const source = form.get("source")?.toString() ?? undefined;
+  const editor = form.get("editor")?.toString() ?? "unknown";
+
+  const pages = layout({ pageNumber: page, title, body, source, updatedAt: new Date().toISOString() });
+  const previewHTML = pages.map((p) => `<div style="margin-bottom:0.5rem">${toHTML(p)}</div>`).join("");
+  const formValues = { page: String(page), title, body, source: source ?? "", editor };
+
+  return new Response(editorShell("", previewHTML, formValues), {
+    headers: { "Content-Type": "text/html;charset=UTF-8" },
+  });
+}
+
+async function handleEditorPublish(request: Request, env: Env): Promise<Response> {
+  if (!checkEditorAuth(request, env)) {
+    return new Response("Unauthorized", { status: 401, headers: { "WWW-Authenticate": "Bearer" } });
+  }
+  if (!env.DB) {
+    return new Response(editorShell("ERR: Database not available (503). Cannot publish without D1."), {
+      status: 503,
+      headers: { "Content-Type": "text/html;charset=UTF-8" },
+    });
+  }
+
+  const form = await request.formData().catch(() => null);
+  if (!form) return new Response("Bad request", { status: 400 });
+
+  const pageNum = parseInt(form.get("page")?.toString() ?? "601", 10);
+  const title = form.get("title")?.toString() ?? "";
+  const body = form.get("body")?.toString() ?? "";
+  const source = form.get("source")?.toString() ?? undefined;
+  const editorName = form.get("editor")?.toString() ?? "unknown";
+
+  if (!title || !body) {
+    return new Response(editorShell("ERR: Title and body are required.", "", {
+      page: String(pageNum), title, body, source: source ?? "", editor: editorName,
+    }), { status: 400, headers: { "Content-Type": "text/html;charset=UTF-8" } });
+  }
+
+  const now = new Date().toISOString();
+  const bulletinId = crypto.randomUUID();
+  const teletextPages = layout({ pageNumber: pageNum, title, body, source, updatedAt: now });
+
+  // Insert bulletin record
+  await env.DB.prepare(
+    "INSERT INTO bulletins (id, page, title, body, source, editor, published_at) VALUES (?,?,?,?,?,?,?)",
+  )
+    .bind(bulletinId, pageNum, title, body, source ?? null, editorName, now)
+    .run();
+
+  // Insert/replace each subpage into pages table
+  for (const p of teletextPages) {
+    const plain = toPlain(p);
+    await env.DB.prepare(
+      "INSERT OR REPLACE INTO pages (number, sub, rows, plain, source, fastext, updated_at) VALUES (?,?,?,?,?,?,?)",
+    )
+      .bind(
+        p.number,
+        p.sub,
+        JSON.stringify(p.rows),
+        plain,
+        p.source ?? null,
+        JSON.stringify(p.fastext),
+        now,
+      )
+      .run();
+  }
+
+  // Insert audit record
+  await env.DB.prepare(
+    "INSERT INTO audit (id, bulletin_id, page, editor, source, published_at) VALUES (?,?,?,?,?,?)",
+  )
+    .bind(crypto.randomUUID(), bulletinId, pageNum, editorName, source ?? null, now)
+    .run();
+
+  return new Response(editorShell(`OK: Page ${pageNum} published (${teletextPages.length} subpage(s)) at ${now}.`), {
+    headers: { "Content-Type": "text/html;charset=UTF-8" },
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -135,6 +457,27 @@ export default {
       return Response.json({ ok: true, version: VERSION, storage: env.DB ? "d1" : "seed" });
     }
 
+    // Editor routes (Task 9)
+    if (pathname === "/editor") {
+      if (request.method === "GET") {
+        if (!checkEditorAuth(request, env)) {
+          return new Response("Unauthorized", {
+            status: 401,
+            headers: { "WWW-Authenticate": "Bearer", "Content-Type": "text/plain" },
+          });
+        }
+        return new Response(editorShell(), {
+          headers: { "Content-Type": "text/html;charset=UTF-8" },
+        });
+      }
+    }
+    if (pathname === "/editor/preview" && request.method === "POST") {
+      return handleEditorPreview(request, env);
+    }
+    if (pathname === "/editor/publish" && request.method === "POST") {
+      return handleEditorPublish(request, env);
+    }
+
     // GET /p/:page[/:sub]
     const pageMatch = pathname.match(/^\/p\/(\d+)(?:\/(\d+))?$/);
     if (pageMatch && request.method === "GET") {
@@ -142,12 +485,13 @@ export default {
       const sub = parseInt(pageMatch[2] ?? "1", 10);
       const page = await getPage(env, number, sub);
       if (!page) {
-        return new Response(notInServicePage(number), {
+        return new Response(notInServiceShell(number), {
           status: 404,
           headers: { "Content-Type": "text/html;charset=UTF-8" },
         });
       }
-      return new Response(pageShell(toHTML(page), page.number, page.sub, page.subTotal), {
+      const plain = toPlain(page);
+      return new Response(pageShell(toHTML(page), page, plain), {
         headers: { "Content-Type": "text/html;charset=UTF-8", "Cache-Control": "public,max-age=60" },
       });
     }
@@ -174,11 +518,22 @@ export default {
       });
     }
 
-    // POST /sms  — Africa's Talking inbound webhook
+    // POST /sms  — Africa's Talking inbound webhook (Task 8)
+    // Form-encoded fields: from, to, text, date, id, linkId (optional)
     if (pathname === "/sms" && request.method === "POST") {
-      const formData = await request.formData().catch(() => null);
-      const rawText = formData?.get("text")?.toString() ?? "";
-      // Accept "PAGE 301", "301", "page 301 2"
+      let rawText = "";
+      const ct = request.headers.get("Content-Type") ?? "";
+      if (ct.includes("application/x-www-form-urlencoded") || ct.includes("multipart/form-data")) {
+        const formData = await request.formData().catch(() => null);
+        rawText = formData?.get("text")?.toString() ?? "";
+      } else {
+        // Fallback: try form-decode body directly
+        const body = await request.text().catch(() => "");
+        const params = new URLSearchParams(body);
+        rawText = params.get("text") ?? "";
+      }
+
+      // Accept "PAGE 301", "PAGE 301 2", "301", "301 2"
       const match = rawText.trim().match(/(?:page\s+)?(\d{3})(?:\s+(\d+))?/i);
       let number = 100;
       let sub = 1;
