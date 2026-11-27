@@ -155,7 +155,7 @@ export function formatHeaderDateTime(now: Date): { date: string; time: string } 
 }
 
 /** Build the header row (row 0) for a given page/sub/total and timestamp. */
-function buildHeader(grid: Cell[][], pageNumber: number, sub: number, total: number, now: Date): void {
+export function buildHeader(grid: Cell[][], pageNumber: number, sub: number, total: number, now: Date): void {
   const { date, time } = formatHeaderDateTime(now);
   // e.g. "LAZARUS P301 FRI 27 NOV 17:05:12"
   // Service prefix: "LAZARUS " (8) + "P" + page (up to 3) + sub suffix
@@ -169,6 +169,20 @@ function buildHeader(grid: Cell[][], pageNumber: number, sub: number, total: num
   const spacer = padTo("", 40 - left.length - dateStr.length - 1 - clockLen, " ");
   const headerText = left + spacer + dateStr + " " + time;
   writeString(grid, 0, 0, headerText.slice(0, 40), { fg: "white", bg: "blue" });
+}
+
+/**
+ * Return a shallow copy of `page` with row 0 re-stamped to `now` (Africa/Lagos).
+ * Use this in request handlers so every served page shows the request time,
+ * not the time the seed was laid out.
+ */
+export function stampHeader(page: TeletextPage, now: Date): TeletextPage {
+  // Deep-copy only row 0 to avoid mutating the shared seed grid.
+  const newRows = page.rows.map((row, r) =>
+    r === 0 ? row.map((cell) => ({ ...cell })) : row,
+  ) as Cell[][];
+  buildHeader(newRows, page.number, page.sub, page.subTotal, now);
+  return { ...page, rows: newRows };
 }
 
 /** Build the title rows (rows 1–2) in double-height cyan. */
@@ -211,11 +225,14 @@ function buildFooter(grid: Cell[][], fastext: Fastext): void {
  * R1.1: wrap to ≤40 chars
  * R1.2: split into subpages at 20 body rows
  * R1.3: row 0 is always the header
+ *
+ * @param now  The timestamp to display in the header clock.  Defaults to
+ *             `new Date()` (call time).  Pass an explicit value in request
+ *             handlers so the header shows the request time, not updatedAt.
  */
-export function layout(input: BulletinInput): TeletextPage[] {
+export function layout(input: BulletinInput, now: Date = new Date()): TeletextPage[] {
   const fastext = input.fastext ?? DEFAULT_FASTEXT;
-  const updatedAt = input.updatedAt ?? new Date().toISOString();
-  const now = new Date(updatedAt);
+  const updatedAt = input.updatedAt ?? now.toISOString();
 
   // Wrap title for the double-height row (40 cols)
   const titleLines = wrapText(input.title, BODY_COLS);

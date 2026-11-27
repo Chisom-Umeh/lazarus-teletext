@@ -12,7 +12,7 @@
 
 import { describe, it, expect } from "vitest";
 import * as fc from "fast-check";
-import { layout, wrapText } from "../src/teletext/layout.ts";
+import { layout, wrapText, formatHeaderDateTime, stampHeader } from "../src/teletext/layout.ts";
 import { toPlain } from "../src/teletext/serialisers.ts";
 
 // ---------------------------------------------------------------------------
@@ -143,6 +143,75 @@ describe("layout", () => {
     expect(row3).toBe("- Bullet one");
     expect(row4).toContain("Bullet two");
     expect(row5).toContain("Bullet three");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Header clock tests (R1.3 — header uses request time, not updatedAt)
+// ---------------------------------------------------------------------------
+
+describe("formatHeaderDateTime", () => {
+  it("converts 2026-11-27T16:05:12Z to FRI 27 NOV 17:05:12 (UTC+1 Lagos)", () => {
+    const now = new Date("2026-11-27T16:05:12Z");
+    const { date, time } = formatHeaderDateTime(now);
+    expect(date).toBe("FRI 27 NOV");
+    expect(time).toBe("17:05:12");
+  });
+
+  it("converts a midnight UTC boundary correctly into Lagos time (UTC+1)", () => {
+    // 2025-03-15T23:30:00Z → 2025-03-16T00:30:00+01:00 (Lagos)
+    const now = new Date("2025-03-15T23:30:00Z");
+    const { date, time } = formatHeaderDateTime(now);
+    expect(date).toBe("SUN 16 MAR");
+    expect(time).toBe("00:30:00");
+  });
+});
+
+describe("layout header clock", () => {
+  it("header row contains the injected 'now' time, not updatedAt", () => {
+    const updatedAt = "2000-01-01T00:00:00Z"; // seed/stored timestamp
+    const now = new Date("2026-11-27T16:05:12Z"); // request time (UTC+1 → 17:05:12)
+    const page = layout({ pageNumber: 301, title: "T", body: "body", updatedAt }, now)[0]!;
+    const header = page.rows[0]!.map((c) => c.char).join("");
+    expect(header).toContain("17:05:12");
+    expect(header).not.toContain("01:00:00");
+  });
+
+  it("header row does NOT contain the updatedAt time when now differs", () => {
+    const updatedAt = "2024-06-01T10:00:00Z"; // stored: 11:00:00 Lagos
+    const now = new Date("2026-11-27T16:05:12Z"); // request: 17:05:12 Lagos
+    const page = layout({ pageNumber: 100, title: "INDEX", body: "text", updatedAt }, now)[0]!;
+    const header = page.rows[0]!.map((c) => c.char).join("");
+    expect(header).toContain("17:05:12");
+    expect(header).not.toContain("11:00:00");
+  });
+});
+
+describe("stampHeader", () => {
+  it("re-stamps row 0 with the given time without mutating the original", () => {
+    const now1 = new Date("2026-11-27T16:05:12Z");
+    const page = layout({ pageNumber: 301, title: "T", body: "body", updatedAt: "2000-01-01T00:00:00Z" }, now1)[0]!;
+
+    const now2 = new Date("2030-07-04T12:00:00Z"); // 13:00:00 Lagos
+    const stamped = stampHeader(page, now2);
+
+    // stamped shows new time
+    const stampedHeader = stamped.rows[0]!.map((c) => c.char).join("");
+    expect(stampedHeader).toContain("13:00:00");
+    expect(stampedHeader).not.toContain("17:05:12");
+
+    // original is unchanged
+    const origHeader = page.rows[0]!.map((c) => c.char).join("");
+    expect(origHeader).toContain("17:05:12");
+  });
+
+  it("preserves page metadata (number, sub, updatedAt) while updating the header", () => {
+    const updatedAt = "2024-01-15T08:00:00Z";
+    const page = layout({ pageNumber: 500, title: "STOCK", body: "data", updatedAt })[0]!;
+    const stamped = stampHeader(page, new Date("2026-11-27T16:05:12Z"));
+    expect(stamped.number).toBe(500);
+    expect(stamped.sub).toBe(1);
+    expect(stamped.updatedAt).toBe(updatedAt);
   });
 });
 

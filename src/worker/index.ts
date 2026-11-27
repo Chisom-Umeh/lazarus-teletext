@@ -17,7 +17,7 @@
  * R5.1–R5.3: editor GET is open; API calls need Bearer; publishing 300–499 requires source.
  */
 
-import { layout } from "../teletext/layout.ts";
+import { layout, stampHeader } from "../teletext/layout.ts";
 import { type TeletextPage } from "../teletext/model.ts";
 import { toHTML, toPlain, toSMS } from "../teletext/serialisers.ts";
 import { getSeedPage, getSeedAllSubpages } from "../teletext/seed.ts";
@@ -419,7 +419,7 @@ function pageShell(
  * R2.3: when a page does not exist, show page 100 with a PAGE NOT IN SERVICE
  * notice.  Returns 200 (not 404) so the shell and SPA navigation keep working.
  */
-async function notInServiceResponse(env: Env, requestedNumber: number): Promise<Response> {
+async function notInServiceResponse(env: Env, requestedNumber: number, now: Date): Promise<Response> {
   const indexPage = await getPage(env, 100, 1);
   if (!indexPage) {
     // Fallback: build a bare index layout on the fly
@@ -428,13 +428,14 @@ async function notInServiceResponse(env: Env, requestedNumber: number): Promise<
       title: "LAZARUS TELETEXT",
       body: "Index unavailable.",
       updatedAt: new Date().toISOString(),
-    })[0]!;
+    }, now)[0]!;
     return new Response(pageShell(toHTML(fallback), fallback, toPlain(fallback), `PAGE NOT IN SERVICE — page ${requestedNumber} does not exist`), {
       headers: { "Content-Type": "text/html;charset=UTF-8" },
     });
   }
   const notice = `PAGE NOT IN SERVICE — page ${requestedNumber} does not exist`;
-  return new Response(pageShell(toHTML(indexPage), indexPage, toPlain(indexPage), notice), {
+  const stamped = stampHeader(indexPage, now);
+  return new Response(pageShell(toHTML(stamped), stamped, toPlain(stamped), notice), {
     headers: { "Content-Type": "text/html;charset=UTF-8" },
   });
 }
@@ -587,7 +588,7 @@ async function handleEditorPreview(request: Request, env: Env): Promise<Response
   const source = form.get("source")?.toString() || undefined;
   const editor = form.get("editor")?.toString() ?? "unknown";
 
-  const teletextPages = layout({ pageNumber: pageNum, title, body, source, updatedAt: new Date().toISOString() });
+  const teletextPages = layout({ pageNumber: pageNum, title, body, source, updatedAt: new Date().toISOString() }, new Date());
   const previewHTML = teletextPages.map((p) => `<div style="margin-bottom:0.5rem">${toHTML(p)}</div>`).join("");
 
   return new Response(previewHTML, {
@@ -699,7 +700,8 @@ export default {
       if (!page) {
         return Response.json({ error: "PAGE NOT IN SERVICE" }, { status: 404 });
       }
-      const body = JSON.stringify(toApiResponse(page));
+      const stamped = stampHeader(page, new Date());
+      const body = JSON.stringify(toApiResponse(stamped));
       return new Response(body, {
         headers: {
           "Content-Type": "application/json;charset=UTF-8",
@@ -716,10 +718,11 @@ export default {
       const page = await getPage(env, number, sub);
       // R2.3: unknown page → show page 100 with PAGE NOT IN SERVICE notice
       if (!page) {
-        return notInServiceResponse(env, number);
+        return notInServiceResponse(env, number, new Date());
       }
-      const plain = toPlain(page);
-      return new Response(pageShell(toHTML(page), page, plain), {
+      const stamped = stampHeader(page, new Date());
+      const plain = toPlain(stamped);
+      return new Response(pageShell(toHTML(stamped), stamped, plain), {
         headers: { "Content-Type": "text/html;charset=UTF-8", "Cache-Control": "public,max-age=60" },
       });
     }
@@ -738,7 +741,7 @@ export default {
           headers: { "Content-Type": "text/plain;charset=UTF-8" },
         });
       }
-      const plain = toPlain(page);
+      const plain = toPlain(stampHeader(page, new Date()));
       return new Response(plain, {
         headers: {
           "Content-Type": "text/plain;charset=UTF-8",

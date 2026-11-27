@@ -6,5 +6,5 @@ compatibility_flags = ["nodejs_compat"]
 [[ d1_databases ]]
 binding = "DB"
 database_name = "lazarus-teletext"
-database_id = "placeholder-replace-before-deploy"
+database_id = "86475bf1-f7a6-4c8d-9f02-ebdd0aad4083"
 migrations_dir = "migrations"
