@@ -15,6 +15,6 @@ Lazarus Teletext resurrects teletext as a **public-health bulletin service for P
 
 ## Non-negotiables
 - Never invent health data. Demo bulletins are clearly labelled "SAMPLE — NOT REAL DATA". Real outbreak figures must cite their source (e.g., NCDC situation report, with date).
-- Clinical cards must be traceable to a named guideline (WHO IMCI 2014, WHO ANC 2016, Nigeria NPI schedule) and give no drug doses.
+- Clinical cards must be traceable to a named guideline (WHO IMCI Chart Booklet 2014, WHO PCPNC 3rd ed. 2015, WHO immunization schedule listing for Nigeria); use only facts recorded in docs/SOURCES.md and give no drug doses.
 - Accessibility: 888 large-print mode, high-contrast, screen-reader text alternative for every frame.
 - Haunting but functional: CRT scanlines, the ghostly flicker of a page "rolling" in, the clock in the header — never at the cost of readability.

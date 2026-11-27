@@ -6,7 +6,7 @@
 - [x] 4. Serialisers: HTML, plain, SMS, edit.tf. _R4.1–R4.2_
 - [ ] 5. Browser renderer with Bedstead font, CRT effects toggle, reduced motion. _R6_
 - [ ] 6. Remote-control keypad, 3-digit entry with rolling search counter, fastext. _R2_
-- [ ] 7. Seed content: 100 index, 300-series danger-sign cards (WHO IMCI 2014 / WHO ANC 2016) with source lines, 400 NPI schedule with source, 200-series SAMPLE outbreak pages. _R3_
+- [ ] 7. Seed content: 100 index, 300-series danger-sign cards (WHO IMCI 2014 / WHO PCPNC 2015, facts only from docs/SOURCES.md) with source lines, 400 NPI schedule with source, 200-series SAMPLE outbreak pages. _R3_
 - [ ] 8. `/txt/:page` and `/sms` (Africa's Talking sandbox). _R4_
 - [ ] 9. Editor console: auth, preview, publish, audit. _R5_
 - [ ] 10. 888 large-print mode, screen-reader text, Lighthouse accessibility ≥ 95. _R6_
