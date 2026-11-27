@@ -26,6 +26,7 @@ import { TELETEXT_CSS } from "../web/styles.ts";
 export interface Env {
   DB?: D1Database;
   EDITOR_SECRET?: string;
+  JUDGE_EDITOR_SECRET?: string;
 }
 
 const VERSION = "0.3.0";
@@ -444,10 +445,39 @@ async function notInServiceResponse(env: Env, requestedNumber: number, now: Date
 // Editor console  (Item 7 / R5.1–R5.3)
 // ---------------------------------------------------------------------------
 
-function checkEditorAuth(request: Request, env: Env): boolean {
-  if (!env.EDITOR_SECRET) return false;
+/**
+ * Constant-time string comparison to prevent timing attacks when checking
+ * secrets.  Returns true only when both strings are equal.
+ */
+function safeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) {
+    // Still compare to avoid early-exit timing leak; result is always false.
+    let diff = 0;
+    const minLen = Math.min(a.length, b.length);
+    for (let i = 0; i < minLen; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+type EditorRole = "editor" | "judge" | null;
+
+/**
+ * Returns the caller's role or null if the secret does not match.
+ * - "editor"  → matched EDITOR_SECRET  → full access
+ * - "judge"   → matched JUDGE_EDITOR_SECRET → preview any page; publish 700–799 only
+ * - null      → no match
+ */
+function checkEditorAuth(request: Request, env: Env): EditorRole {
   const auth = request.headers.get("Authorization") ?? "";
-  return auth === `Bearer ${env.EDITOR_SECRET}`;
+  const prefix = "Bearer ";
+  if (!auth.startsWith(prefix)) return null;
+  const token = auth.slice(prefix.length);
+  if (env.EDITOR_SECRET && safeEqual(token, env.EDITOR_SECRET)) return "editor";
+  if (env.JUDGE_EDITOR_SECRET && safeEqual(token, env.JUDGE_EDITOR_SECRET)) return "judge";
+  return null;
 }
 
 /**
@@ -597,7 +627,8 @@ async function handleEditorPreview(request: Request, env: Env): Promise<Response
 }
 
 async function handleEditorPublish(request: Request, env: Env): Promise<Response> {
-  if (!checkEditorAuth(request, env)) {
+  const role = checkEditorAuth(request, env);
+  if (!role) {
     return new Response("Unauthorized", { status: 401, headers: { "WWW-Authenticate": "Bearer" } });
   }
   if (!env.DB) {
@@ -626,6 +657,15 @@ async function handleEditorPublish(request: Request, env: Env): Promise<Response
       status: 400, headers: { "Content-Type": "application/json" },
     });
   }
+
+  // Judges may only publish to the sandbox range 700–799.
+  if (role === "judge" && (pageNum < 700 || pageNum > 799)) {
+    return new Response(
+      JSON.stringify({ error: "Judge accounts may only publish to pages 700–799 (judge sandbox). Use a full editor secret to publish elsewhere." }),
+      { status: 403, headers: { "Content-Type": "application/json" } },
+    );
+  }
+
   // R5.3: clinical pages (300–499) must have a source citation.
   if (pageNum >= 300 && pageNum <= 499 && !source) {
     return new Response(JSON.stringify({ error: "Source citation is required for clinical pages (300–499) — R5.3." }), {
@@ -633,13 +673,16 @@ async function handleEditorPublish(request: Request, env: Env): Promise<Response
     });
   }
 
+  // Audit row records editor with "(judge)" suffix for judge-role publishes.
+  const auditEditor = role === "judge" ? `${editorName} (judge)` : editorName;
+
   const now = new Date().toISOString();
   const bulletinId = crypto.randomUUID();
   const teletextPages = layout({ pageNumber: pageNum, title, body, source, updatedAt: now });
 
   await env.DB.prepare(
     "INSERT INTO bulletins (id, page, title, body, source, editor, published_at) VALUES (?,?,?,?,?,?,?)",
-  ).bind(bulletinId, pageNum, title, body, source ?? null, editorName, now).run();
+  ).bind(bulletinId, pageNum, title, body, source ?? null, auditEditor, now).run();
 
   for (const p of teletextPages) {
     const plain = toPlain(p);
@@ -653,7 +696,7 @@ async function handleEditorPublish(request: Request, env: Env): Promise<Response
 
   await env.DB.prepare(
     "INSERT INTO audit (id, bulletin_id, page, editor, source, published_at) VALUES (?,?,?,?,?,?)",
-  ).bind(crypto.randomUUID(), bulletinId, pageNum, editorName, source ?? null, now).run();
+  ).bind(crypto.randomUUID(), bulletinId, pageNum, auditEditor, source ?? null, now).run();
 
   return new Response(JSON.stringify({ ok: true, page: pageNum, subpages: teletextPages.length, publishedAt: now }), {
     headers: { "Content-Type": "application/json" },

@@ -36,12 +36,13 @@ import p303  from "../../content/303.json" with { type: "json" };
 import p400  from "../../content/400.json" with { type: "json" };
 import p500  from "../../content/500.json" with { type: "json" };
 import p600  from "../../content/600.json" with { type: "json" };
+import p700  from "../../content/700.json" with { type: "json" };
 import p888  from "../../content/888.json" with { type: "json" };
 
 const SEED_BULLETINS: BulletinInput[] = [
   p100, p200, p201, p202, p203,
   p300, p301, p302, p303,
-  p400, p500, p600, p888,
+  p400, p500, p600, p700, p888,
 ] as BulletinInput[];
 
 // ---------------------------------------------------------------------------

@@ -19,6 +19,8 @@ A teletext-style public-health bulletin service for Nigerian primary health cent
 | 400  | Nigeria routine immunisation schedule (NPI) |
 | 500  | Drug & vaccine stock board by LGA (SAMPLE) |
 | 600  | Health-worker notices |
+| 700  | Judge sandbox index (hackathon judging — no health data) |
+| 701–799 | Judge sandbox publishing range |
 | 888  | Large-print / plain mode toggle |
 
 ---
@@ -33,8 +35,8 @@ A teletext-style public-health bulletin service for Nigerian primary health cent
 | `POST` | `/sms` | Africa's Talking inbound webhook. Accepts `PAGE 301` or `301`. Replies with up to 3 × 160-char segments (title + body only, no header clock or fastext footer). |
 | `GET` | `/api/page/:page[/:sub]` | Compact JSON for SPA navigation. Contains `html`, `plain`, `fastext`, `source`, and metadata. Each response is under 2 KB gzipped. Returns 404 JSON for unknown pages. |
 | `GET` | `/editor` | Editor console (open — no auth required to load the page). |
-| `POST` | `/editor/preview` | Preview a bulletin as teletext HTML. Requires `Authorization: Bearer <EDITOR_SECRET>`. |
-| `POST` | `/editor/publish` | Publish a bulletin to D1. Requires Bearer token, editor name, and source citation (required for pages 300–499). |
+| `POST` | `/editor/preview` | Preview a bulletin as teletext HTML. Requires `Authorization: Bearer <EDITOR_SECRET>` or `Bearer <JUDGE_EDITOR_SECRET>`. |
+| `POST` | `/editor/publish` | Publish a bulletin to D1. Requires Bearer token, editor name, and source citation (required for pages 300–499). `EDITOR_SECRET` grants full access. `JUDGE_EDITOR_SECRET` restricts publishing to pages 700–799 (judge sandbox); attempts outside that range return 403. Audit rows for judge publishes record the editor as `<name> (judge)`. |
 | `GET` | `/health` | `{ ok: true, version, storage }` |
 
 ---
@@ -102,6 +104,15 @@ wrangler d1 execute lazarus-teletext --file=migrations/0001_init.sql
 wrangler secret put EDITOR_SECRET
 # Enter a strong random string when prompted
 ```
+
+For hackathon judging, also set the judge-only editor secret:
+
+```bash
+wrangler secret put JUDGE_EDITOR_SECRET
+# Enter a separate strong random string — do not reuse EDITOR_SECRET
+```
+
+The judge secret permits preview of any page and publishing only to pages 700–799 (the judge sandbox). `EDITOR_SECRET` retains full access.
 
 ### 4. Deploy
 

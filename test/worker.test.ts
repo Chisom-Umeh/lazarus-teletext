@@ -386,4 +386,78 @@ describe("Worker fetch handler", () => {
     const body = await resp.json() as { error: string };
     expect(body.error.toLowerCase()).toContain("source");
   });
+
+  // ── Judge-secret tests (R5 editor — hackathon judging) ───────────────────
+
+  it("wrong secret returns 401 for preview", async () => {
+    const worker = await getWorker();
+    const form = new URLSearchParams({ page: "701", title: "T", body: "B", editor: "Judge" });
+    const resp = await worker.fetch(
+      new Request("https://example.com/editor/preview", {
+        method: "POST",
+        headers: { Authorization: "Bearer wrong-secret", "Content-Type": "application/x-www-form-urlencoded" },
+        body: form.toString(),
+      }),
+      { EDITOR_SECRET: "editor-secret", JUDGE_EDITOR_SECRET: "judge-secret" },
+    );
+    expect(resp.status).toBe(401);
+  });
+
+  it("judge secret publishing to page 701 succeeds (mock DB)", async () => {
+    const worker = await getWorker();
+    const auditRows: unknown[] = [];
+    const mockDB = {
+      prepare: (sql: string) => ({
+        bind: (..._args: unknown[]) => ({
+          run: async () => {
+            if (sql.includes("INSERT INTO audit")) auditRows.push(_args);
+            return {};
+          },
+          first: async () => null,
+        }),
+      }),
+    } as unknown as D1Database;
+    const form = new URLSearchParams({
+      page: "701", title: "JUDGE TEST", body: "Judge sandbox test.", editor: "Alice",
+    });
+    const resp = await worker.fetch(
+      new Request("https://example.com/editor/publish", {
+        method: "POST",
+        headers: { Authorization: "Bearer judge-secret", "Content-Type": "application/x-www-form-urlencoded" },
+        body: form.toString(),
+      }),
+      { EDITOR_SECRET: "editor-secret", JUDGE_EDITOR_SECRET: "judge-secret", DB: mockDB },
+    );
+    expect(resp.status).toBe(200);
+    const body = await resp.json() as { ok: boolean; page: number };
+    expect(body.ok).toBe(true);
+    expect(body.page).toBe(701);
+    // Audit row must record editor as "Alice (judge)"
+    expect(auditRows.length).toBeGreaterThan(0);
+    const auditArgs = auditRows[0] as unknown[];
+    expect(String(auditArgs[3])).toBe("Alice (judge)");
+  });
+
+  it("judge secret publishing to page 301 returns 403 with clear message", async () => {
+    const worker = await getWorker();
+    const mockDB = {
+      prepare: () => ({ bind: () => ({ run: async () => ({}), first: async () => null }) }),
+    } as unknown as D1Database;
+    const form = new URLSearchParams({
+      page: "301", title: "CLINICAL", body: "Test body.", source: "WHO IMCI 2014", editor: "Judge",
+    });
+    const resp = await worker.fetch(
+      new Request("https://example.com/editor/publish", {
+        method: "POST",
+        headers: { Authorization: "Bearer judge-secret", "Content-Type": "application/x-www-form-urlencoded" },
+        body: form.toString(),
+      }),
+      { EDITOR_SECRET: "editor-secret", JUDGE_EDITOR_SECRET: "judge-secret", DB: mockDB },
+    );
+    expect(resp.status).toBe(403);
+    const body = await resp.json() as { error: string };
+    expect(body.error).toContain("700");
+    expect(body.error).toContain("799");
+  });
+
 });
